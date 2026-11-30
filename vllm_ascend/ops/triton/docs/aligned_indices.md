@@ -30,24 +30,29 @@ and buffer addresses stable and updates their contents in place.
 
 ## Ascend implementation
 
-The kernel partitions the contiguous output into tiles of 32 INT32 values.
-Each tile owns complete 32-byte spans, including spans shared by adjacent cache
-groups. It reads one scalar block-table pointer for each group intersecting the
-tile, gathers the selected INT32 values, and writes only live rows. The grid is capped at 65535
-programs. Larger outputs assign multiple tiles to each program. The live batch
-count and output address are runtime arguments marked `do_not_specialize`.
+When each group's output span is 32-byte aligned, one program owns one group
+and one 32-element tile. It loads that group's table address outside any group
+loop. This avoids carrying a dynamically loaded pointer through structured
+control flow. The kernel rebases the table address on the output pointer and
+uses the resulting INT32-element offset for its masked gather.
+
+When group boundaries are not 32-byte aligned, the flattened fallback assigns
+complete 32-byte output spans to programs, including spans shared by adjacent
+groups. It visits only the groups intersecting each span. Both kernels preserve
+inactive output rows. The aligned path is selected only when each group's
+`max_reqs * state_slots` span is divisible by eight INT32 elements and the grid
+contains at most 65535 programs. The live batch count and output address are
+runtime arguments marked `do_not_specialize`.
 
 Upstream's `get_aligned_state_indices_multi_group_kernel` loads a vector of
 table pointers. On A3 with Triton 3.6.0, compiling that kernel for 24 groups,
 8 requests and 4 slots fails in `TritonToUnstructure` during pointer-offset
 analysis. The Ascend kernel keeps the same index formula using scalar table
-pointers. Each runtime table address is rebased as a scalar INT32-element offset
-from the output pointer. The offset is added to the vector indices before the
-single `output + group_offsets` pointer expression, so neither `int_to_ptr` nor
-a dynamic scalar-pointer `splat` is emitted. Both addresses are INT32-aligned,
-so the byte-address difference is exactly divisible by four. This preserves the
-single launch and the original memory accesses without requiring the independent
-block tables to be contiguous.
+pointers. The flattened fallback rebases each runtime table address as a scalar
+INT32-element offset from the output pointer. The aligned path uses the same
+address relation but loads one table per program. Both addresses are INT32
+aligned, so the byte-address difference is exactly divisible by four. The
+independent block tables do not need to be contiguous.
 
 ## Tests
 

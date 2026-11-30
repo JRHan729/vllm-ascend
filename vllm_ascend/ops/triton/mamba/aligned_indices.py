@@ -11,9 +11,54 @@ from vllm.triton_utils import tl, triton
 if TYPE_CHECKING:
     from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
 
-# A 128-byte tile keeps stores aligned and limits how many group pointers it visits.
+# A 32-element tile contains four 32-byte output spans.
 _TILE_SIZE = 32
 _MAX_PROGRAMS = 65535
+# One 32-byte output span contains eight INT32 elements.
+_INT32_ALIGNMENT_ELEMENTS = 8
+
+
+@triton.jit(do_not_specialize=["num_reqs", "output_addr"])
+def _aligned_indices_group_kernel(
+    table_ptrs,
+    seq_lens,
+    output,
+    output_addr: tl.int64,
+    table_stride: tl.int64,
+    seq_stride: tl.constexpr,
+    num_reqs,
+    MAX_REQS: tl.constexpr,
+    STATE_SLOTS: tl.constexpr,
+    CACHE_BLOCK_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    group = tl.program_id(0)
+    offset_dtype: tl.constexpr = tl.int64 if MAX_REQS * STATE_SLOTS > 2**31 - BLOCK else tl.int32
+    offsets = tl.program_id(1).to(offset_dtype) * BLOCK + tl.arange(0, BLOCK)
+    rows = offsets // STATE_SLOTS
+    slots = offsets % STATE_SLOTS
+    valid = rows < num_reqs
+    safe_rows = tl.minimum(rows, num_reqs - 1)
+
+    lengths = tl.load(seq_lens + safe_rows * seq_stride, valid, other=1)
+    first_slot = tl.maximum((lengths - 1) // CACHE_BLOCK_SIZE, 0).to(tl.int64)
+
+    # Each program owns one group, so its table address is loaded outside any
+    # group loop. Rebase the address on the real output pointer to avoid
+    # int_to_ptr and dynamic pointer values across structured control flow.
+    table_addr = tl.load(table_ptrs + group)
+    table_offset = (table_addr - output_addr) >> 2
+    source_offsets = (
+        table_offset
+        + safe_rows.to(tl.int64) * table_stride
+        + first_slot
+        + slots.to(tl.int64)
+    )
+    values = tl.load(output + source_offsets, valid, other=0)
+
+    group_stride = MAX_REQS * STATE_SLOTS
+    output_offsets = group.to(offset_dtype) * group_stride + offsets
+    tl.store(output + output_offsets, values, valid)
 
 
 @triton.jit(do_not_specialize=["num_reqs", "output_addr"])
@@ -84,23 +129,44 @@ def compute_aligned_state_indices(
     assert table_ptrs.device == seq_lens.device == output.device
     if num_reqs == 0:
         return output[:, :0]
-    num_tiles = triton.cdiv(output.numel(), _TILE_SIZE)
-    num_programs = min(num_tiles, _MAX_PROGRAMS)
-    _aligned_indices_kernel[(num_programs,)](
-        table_ptrs,
-        seq_lens,
-        output,
-        output.data_ptr(),
-        table_stride,
-        seq_lens.stride(0),
-        num_reqs,
-        MAX_REQS=max_reqs,
-        NUM_GROUPS=num_groups,
-        STATE_SLOTS=state_slots,
-        CACHE_BLOCK_SIZE=cache_block_size,
-        BLOCK=_TILE_SIZE,
-        TILES_PER_PROGRAM=triton.cdiv(num_tiles, num_programs),
-        multibuffer=False,
-        unit_flag=False,
-    )
+    group_stride = max_reqs * state_slots
+    group_tiles = triton.cdiv(group_stride, _TILE_SIZE)
+    group_programs = num_groups * group_tiles
+    # Group-local programs cannot share a 32-byte output span.
+    if group_stride % _INT32_ALIGNMENT_ELEMENTS == 0 and group_programs <= _MAX_PROGRAMS:
+        _aligned_indices_group_kernel[(num_groups, group_tiles)](
+            table_ptrs,
+            seq_lens,
+            output,
+            output.data_ptr(),
+            table_stride,
+            seq_lens.stride(0),
+            num_reqs,
+            MAX_REQS=max_reqs,
+            STATE_SLOTS=state_slots,
+            CACHE_BLOCK_SIZE=cache_block_size,
+            BLOCK=_TILE_SIZE,
+            multibuffer=False,
+            unit_flag=False,
+        )
+    else:
+        num_tiles = triton.cdiv(output.numel(), _TILE_SIZE)
+        num_programs = min(num_tiles, _MAX_PROGRAMS)
+        _aligned_indices_kernel[(num_programs,)](
+            table_ptrs,
+            seq_lens,
+            output,
+            output.data_ptr(),
+            table_stride,
+            seq_lens.stride(0),
+            num_reqs,
+            MAX_REQS=max_reqs,
+            NUM_GROUPS=num_groups,
+            STATE_SLOTS=state_slots,
+            CACHE_BLOCK_SIZE=cache_block_size,
+            BLOCK=_TILE_SIZE,
+            TILES_PER_PROGRAM=triton.cdiv(num_tiles, num_programs),
+            multibuffer=False,
+            unit_flag=False,
+        )
     return output[:, :num_reqs]

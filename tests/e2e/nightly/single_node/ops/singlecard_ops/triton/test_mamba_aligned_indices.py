@@ -22,8 +22,13 @@ pytestmark = pytest.mark.skipif(
 )
 @pytest.mark.parametrize(
     "num_groups,max_reqs,slots,lengths,seq_dtype",
-    [(1, 4, 1, [], torch.int32), (3, 9, 3, [0, 16, 17, 129], torch.int64), (24, 4, 17, [1, 16, 17, 241], torch.int32)],
-    ids=["empty", "partial-unaligned", "full-wide"],
+    [
+        (1, 4, 1, [], torch.int32),
+        (3, 9, 3, [0, 16, 17, 129], torch.int64),
+        (24, 4, 17, [1, 16, 17, 241], torch.int32),
+        (10, 1, 8, [1], torch.int32),
+    ],
+    ids=["empty", "partial-unaligned", "full-wide", "ten-groups-aligned-span"],
 )
 def test_aligned_state_indices_match_torch_gather(num_groups, max_reqs, slots, lengths, seq_dtype):
     num_reqs, columns, block_size = len(lengths), 32, 16
