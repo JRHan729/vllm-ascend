@@ -51,6 +51,9 @@ _GDN_CUMSUM_WORKING_SET = 2**18
 # Accepted-token counts are one-based. The zero-length query segment makes
 # graph-padding rows no-ops, while 1 keeps their count valid for GDN kernels.
 _GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT = 1
+# Private performance-baseline branch: retain aligned-state gathering but
+# disable cross-group metadata reuse and batched graph-state updates.
+_BASELINE_DISABLE_GDN_METADATA_REUSE = True
 
 
 def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
@@ -431,18 +434,22 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         )
         if getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0) and not self._ascend_gdn_checkpoints:
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
-        self.supports_update_block_table = (
+        supports_update_block_table = (
             type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
             # Checkpoint offsets are masked against each group's actual state pages.
             and not self._ascend_gdn_checkpoints
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
         )
+        self.supports_update_block_table = (
+            supports_update_block_table and not _BASELINE_DISABLE_GDN_METADATA_REUSE
+        )
         # One layout only: a fallback build may overwrite the graph inputs.
         self._decode_layout_key: tuple | None = None
         self._decode_layout_metadata: GDNAttentionMetadata | None = None
         self._spec_state_view: torch.Tensor | None = None
-        if self.supports_update_block_table:
+        if supports_update_block_table:
             self.mamba_aligned_state_indices: torch.Tensor | None = None
+        if self.supports_update_block_table:
             # Lazy load for MRV2 graph-state updates.
             from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 
