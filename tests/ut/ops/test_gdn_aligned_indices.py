@@ -22,8 +22,10 @@ def _context(output):
 
 @pytest.mark.parametrize("num_reqs,separate_tables", [(0, False), (17, False), (17, True)])
 def test_gather_uses_existing_output(monkeypatch, num_reqs, separate_tables):
-    kernel = MagicMock()
-    monkeypatch.setattr(aligned_indices, "_aligned_indices_kernel", kernel)
+    flat_kernel = MagicMock()
+    group_kernel = MagicMock()
+    monkeypatch.setattr(aligned_indices, "_aligned_indices_kernel", flat_kernel)
+    monkeypatch.setattr(aligned_indices, "_aligned_indices_group_kernel", group_kernel)
     seq_lens = torch.ones(66, dtype=torch.int32)[::2]
     output = torch.full((24, 33, 3), -99, dtype=torch.int32)
     ctx = _context(output)
@@ -35,14 +37,41 @@ def test_gather_uses_existing_output(monkeypatch, num_reqs, separate_tables):
     assert actual.shape == (24, num_reqs, 3)
     assert actual.untyped_storage().data_ptr() == output.untyped_storage().data_ptr()
     if not num_reqs:
-        kernel.__getitem__.assert_not_called()
+        flat_kernel.__getitem__.assert_not_called()
+        group_kernel.__getitem__.assert_not_called()
         return
-    kernel.__getitem__.assert_called_once()
-    launch = kernel.__getitem__.return_value
+    flat_kernel.__getitem__.assert_called_once()
+    group_kernel.__getitem__.assert_not_called()
+    launch = flat_kernel.__getitem__.return_value
     launch.assert_called_once()
     args, _ = launch.call_args
     assert args[0] is table_ptrs and args[1] is seq_lens and args[2] is output
     assert args[3:] == (output.data_ptr(), 64, 2, num_reqs)
+
+
+def test_aligned_group_span_dispatches_to_group_kernel(monkeypatch):
+    flat_kernel = MagicMock()
+    group_kernel = MagicMock()
+    monkeypatch.setattr(aligned_indices, "_aligned_indices_kernel", flat_kernel)
+    monkeypatch.setattr(aligned_indices, "_aligned_indices_group_kernel", group_kernel)
+
+    seq_lens = torch.ones(2, dtype=torch.int32)[::2]
+    output = torch.full((10, 1, 8), -99, dtype=torch.int32)
+    ctx = _context(output)
+
+    actual = aligned_indices.compute_aligned_state_indices(ctx, seq_lens, 1)
+
+    assert actual.shape == (10, 1, 8)
+    assert actual.untyped_storage().data_ptr() == output.untyped_storage().data_ptr()
+    flat_kernel.__getitem__.assert_not_called()
+    group_kernel.__getitem__.assert_called_once_with((10, 1))
+    launch = group_kernel.__getitem__.return_value
+    launch.assert_called_once()
+    args, kwargs = launch.call_args
+    assert args[0] is ctx.block_table_ptrs and args[1] is seq_lens and args[2] is output
+    assert args[3:] == (output.data_ptr(), 64, 2, 1)
+    assert kwargs["MAX_REQS"] == 1
+    assert kwargs["STATE_SLOTS"] == 8
 
 
 def test_npu_gather_rejects_non_contiguous_output():
