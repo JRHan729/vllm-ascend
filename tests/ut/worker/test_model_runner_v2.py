@@ -2735,7 +2735,6 @@ def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend):
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
-        "kv_transfer",
         "sparse_offload",
         "adaptive",
     ],
@@ -2753,14 +2752,24 @@ def test_kimi_dflash2_device_length_policy_falls_back(unsupported):
         runner.speculator.attn_groups[0][0].backend = AscendAttentionBackend
     elif unsupported.endswith("parallel_size"):
         setattr(runner.parallel_config, unsupported, 2)
-    elif unsupported == "kv_transfer":
-        runner.vllm_config.kv_transfer_config = object()
     elif unsupported == "sparse_offload":
         runner.ascend_config.sparse_kv_offload_config.enabled = True
     elif unsupported == "adaptive":
         runner.speculative_config.enable_adaptive_verification = True
     runner.initialize_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is False
+
+
+@pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer"])
+def test_kimi_dflash2_device_lengths_survive_kv_transfer(kv_role):
+    # P/D moves whole cache blocks by block table and restores rejection tails
+    # on device, so the connector does not consume the exact host snapshot.
+    # Keep the device-length fast path open on D under KV transfer, matching
+    # the contract already accepted for the DSpark drafter in P/D.
+    runner = _kimi_dflash_device_length_runner()
+    runner.vllm_config.kv_transfer_config = None if kv_role is None else SimpleNamespace(kv_role=kv_role)
+    runner.initialize_spec_cpu_length_sync()
+    assert runner._can_skip_spec_cpu_length_sync() is True
 
 
 def _m3_device_length_runner():

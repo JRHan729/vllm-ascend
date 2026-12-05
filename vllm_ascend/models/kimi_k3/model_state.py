@@ -37,10 +37,15 @@ class AscendKimiModelState(AscendMambaHybridModelState):
 
     @staticmethod
     def _dflash2_uses_device_lengths(runner: "NPUModelRunner") -> bool:
-        if (
-            runner.parallel_config.decode_context_parallel_size != 1
-            or runner.vllm_config.kv_transfer_config is not None
-        ):
+        # DCP partitions host sequence lengths to build each rank's local
+        # history (`cp_seq_len`, `cp_history_seq_len`). A stale optimistic
+        # mirror would overstate those shards and let the draft read KV beyond
+        # the accepted prefix, so context parallelism keeps exact host counts.
+        # KV transfer does not: connectors move whole cache blocks by block
+        # table and the Mooncake SFA adapter reads the scheduler's optimistic
+        # `num_computed_tokens_np`, which no length policy refreshes, and
+        # DSpark already skips the host sync under P/D for this model.
+        if runner.parallel_config.decode_context_parallel_size != 1:
             return False
 
         from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
