@@ -1,0 +1,4 @@
+pr: 8
+entries:
+  - category: performance
+    text: Kimi-K3.1 DFlash2 draft decoding keeps the device-side sequence-length fast path when KV transfer (P/D disaggregation) is configured, removing a per-decode-step device-to-host copy and event synchronization from the D instance. Requires DCP=1.
