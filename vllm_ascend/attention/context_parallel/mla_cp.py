@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from functools import partial
 from math import lcm
 
 import numpy as np
@@ -28,6 +29,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     CPKVScope,
     DCPImplMixin,
     DCPMetadataBuilderMixin,
+    get_cp_max_num_reqs,
     use_history_current_split_decode,
 )
 from vllm_ascend.attention.utils import (
@@ -57,7 +59,19 @@ class MLADCPParamProvider:
             lengths = decode.cp_seq_len
             assert lengths is not None
             if isinstance(lengths, torch.Tensor):
-                lengths = lengths.tolist()
+                # A device partition view must stay on device: calling tolist()
+                # here would reintroduce the per-step D2H sync that the device
+                # length path removes. Capture binds only the live rows, while
+                # this update pads to the captured token count; extending the
+                # persistent zero-tail buffer avoids a per-replay allocation.
+                if lengths.numel() < self.num_tokens:
+                    buffer = getattr(decode, "cp_seq_len_buffer", None)
+                    if buffer is None:
+                        lengths = torch.cat([lengths, lengths.new_zeros(self.num_tokens - lengths.numel())])
+                    else:
+                        assert buffer.numel() >= self.num_tokens
+                        lengths = buffer[: self.num_tokens]
+                return {"actual_seq_kvlen": lengths}
             return {"actual_seq_kvlen": lengths + [0] * max(0, self.num_tokens - len(lengths))}
         query_lens = decode.actual_seq_lengths_q
         assert query_lens is not None
@@ -66,8 +80,8 @@ class MLADCPParamProvider:
         else:
             kv_lens, block_table = query_lens, None
         assert kv_lens is not None
-        if isinstance(kv_lens, torch.Tensor):
-            kv_lens = kv_lens.tolist()
+        # A history tensor view is already padded to the captured query-row
+        # count, so bind it directly without a device-to-host copy.
         return {"actual_seq_qlen": query_lens, "actual_seq_kvlen": kv_lens, "block_table": block_table}
 
 
@@ -90,9 +104,14 @@ class DCPChunkedContextMetadata(ChunkedContextMetadata):
 class AscendMLADCPDecodeMetadata(AscendMLADecodeMetadata):
     """MLA decode metadata fields used only by DCP."""
 
-    cp_seq_len: list[int] | None = None
+    cp_seq_len: list[int] | torch.Tensor | None = None
     dcp_mtp_attn_mask: torch.Tensor = None
-    cp_history_seq_len: list[int] | None = None
+    cp_history_seq_len: list[int] | torch.Tensor | None = None
+    # Persistent device partition buffers backing the tensor views above.
+    # The updatable graph extends the FULL view to the captured token count
+    # without allocating, so these stay None on the host-list path.
+    cp_seq_len_buffer: torch.Tensor | None = None
+    cp_history_seq_len_buffer: torch.Tensor | None = None
 
     def update_dcp_seq_lens_cpu(
         self,
@@ -118,6 +137,46 @@ class AscendMLADCPDecodeMetadata(AscendMLADecodeMetadata):
         num_padded = len(self.actual_seq_lengths_q) - len(cp_history_seq_len)
         self.cp_history_seq_len = cp_history_seq_len + [0] * num_padded
 
+    def update_dcp_seq_lens_device(
+        self,
+        seq_lens: torch.Tensor,
+        query_lens: torch.Tensor,
+        *,
+        dcp_size: int,
+        dcp_rank: int,
+        cp_kv_cache_interleave_size: int,
+        seq_lens_buf: torch.Tensor,
+        history_seq_lens_buf: torch.Tensor,
+    ) -> None:
+        """Partition device lengths for this rank without a host sync.
+
+        ``seq_lens`` carries the rejection-corrected device lengths, so the
+        DCP shards stay exact while the runner skips the per-step host mirror
+        refresh. Both views slice persistent buffers whose addresses are
+        stable across updatable-graph replays; the zeroed tails reproduce the
+        host path's padding rows.
+        """
+        assert self.actual_seq_lengths_q is not None
+        num_reqs = seq_lens.shape[0]
+        partition = partial(
+            get_dcp_local_seq_lens,
+            dcp_size=dcp_size,
+            dcp_rank=dcp_rank,
+            cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
+        )
+        seq_lens_buf[:num_reqs].copy_(partition(seq_lens), non_blocking=True)
+        seq_lens_buf[num_reqs:].zero_()
+        # Queries must be subtracted globally before partitioning history.
+        history_lens = torch.clamp(seq_lens - query_lens[:num_reqs], min=0)
+        history_seq_lens_buf[:num_reqs].copy_(partition(history_lens), non_blocking=True)
+        history_seq_lens_buf[num_reqs:].zero_()
+        self.cp_seq_len = seq_lens_buf[:num_reqs]
+        self.cp_seq_len_buffer = seq_lens_buf
+        num_padded = len(self.actual_seq_lengths_q) - num_reqs
+        assert num_padded >= 0
+        self.cp_history_seq_len = history_seq_lens_buf[: num_reqs + num_padded]
+        self.cp_history_seq_len_buffer = history_seq_lens_buf
+
 
 class AscendMlaDCPMetadataBuilder(
     DCPMetadataBuilderMixin,
@@ -129,6 +188,9 @@ class AscendMlaDCPMetadataBuilder(
     # Non-causal block drafters (e.g. DSpark) attend to all DCP-local KV.
     # Causal multi-token queries still need history/current split attention.
     supports_non_causal_multi_token_dcp = True
+    # Class-level default so partially constructed builders (and unit-test
+    # fakes) keep the host-length path until the spec-decode policy opts in.
+    dcp_device_lengths = False
 
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
@@ -164,6 +226,17 @@ class AscendMlaDCPMetadataBuilder(
             self.block_size,
             self.cp_virtual_block_size,
         )
+        # Opt-in device-length partitioning (class default False). The
+        # spec-decode policy enables it once every DCP length consumer can read
+        # the persistent device buffers, so the runner can skip the per-step
+        # host mirror refresh. Rows cover both per-request partitions and the
+        # FULL provider's token-count pad.
+        max_partition_rows = max(
+            get_cp_max_num_reqs(vllm_config) + 1,
+            vllm_config.scheduler_config.max_num_batched_tokens,
+        )
+        self._dcp_seq_lens_buf = torch.zeros(max_partition_rows, dtype=torch.int32, device=device)
+        self._dcp_history_seq_lens_buf = torch.zeros(max_partition_rows, dtype=torch.int32, device=device)
 
     def _get_pcp_prefill_kv_inputs(
         self,
@@ -302,6 +375,23 @@ class AscendMlaDCPMetadataBuilder(
     ) -> AscendMLADecodeMetadata:
         decode_metadata = super().build_decode_metadata(common_prefix_len, common_attn_metadata)
         assert isinstance(decode_metadata, AscendMLADCPDecodeMetadata)
+        if self.dcp_device_lengths:
+            # The device lengths are rejection-corrected while the host mirror
+            # may still be an optimistic upper bound, so partition the device
+            # tensor and keep the FIA arguments as no-sync buffer views.
+            num_decodes = self.num_decodes
+            query_start_loc = common_attn_metadata.query_start_loc
+            decode_metadata.update_dcp_seq_lens_device(
+                common_attn_metadata.seq_lens[:num_decodes],
+                query_start_loc[1 : num_decodes + 1] - query_start_loc[:num_decodes],
+                dcp_size=self.dcp_size,
+                dcp_rank=self.dcp_rank,
+                cp_kv_cache_interleave_size=self.cp_local_block_size,
+                seq_lens_buf=self._dcp_seq_lens_buf,
+                history_seq_lens_buf=self._dcp_history_seq_lens_buf,
+            )
+            decode_metadata.dcp_mtp_attn_mask = None
+            return decode_metadata
         dcp_local_seq_lens_cpu = common_attn_metadata.dcp_local_seq_lens_cpu
         assert dcp_local_seq_lens_cpu is not None
         seq_lens_cpu = self.seq_lens[: self.num_decodes]

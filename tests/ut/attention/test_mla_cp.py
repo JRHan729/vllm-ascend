@@ -104,6 +104,80 @@ def test_mla_dcp_consumes_local_lengths_and_only_partitions_history(num_decodes)
     assert result.dcp_mtp_attn_mask is None
 
 
+def _local_dcp_lengths(lengths: list[int], size: int, rank: int, interleave: int) -> list[int]:
+    return [sum((position // interleave) % size == rank for position in range(length)) for length in lengths]
+
+
+@pytest.mark.parametrize("dcp_size,dcp_rank,interleave", [(2, 0, 4), (2, 1, 4), (8, 7, 1)])
+def test_mla_dcp_device_length_partition_matches_local_oracle(dcp_size, dcp_rank, interleave) -> None:
+    seq_lens = torch.tensor([21, 40], dtype=torch.int32)
+    query_lens = torch.tensor([3, 4], dtype=torch.int32)
+    decode = AscendMLADCPDecodeMetadata(
+        input_positions=torch.arange(7),
+        block_table=torch.ones((2, 2), dtype=torch.int32),
+        seq_lens=seq_lens,
+        max_seq_lens=40,
+        seq_lens_list=seq_lens.tolist(),
+        actual_seq_lengths_q=[3, 7, 11],
+    )
+    seq_lens_buf = torch.zeros(4, dtype=torch.int32)
+    history_seq_lens_buf = torch.zeros(4, dtype=torch.int32)
+
+    decode.update_dcp_seq_lens_device(
+        seq_lens,
+        query_lens,
+        dcp_size=dcp_size,
+        dcp_rank=dcp_rank,
+        cp_kv_cache_interleave_size=interleave,
+        seq_lens_buf=seq_lens_buf,
+        history_seq_lens_buf=history_seq_lens_buf,
+    )
+
+    assert decode.cp_seq_len.tolist() == _local_dcp_lengths([21, 40], dcp_size, dcp_rank, interleave)
+    assert decode.cp_history_seq_len.tolist() == _local_dcp_lengths([18, 36], dcp_size, dcp_rank, interleave) + [0]
+    assert decode.cp_seq_len.data_ptr() == seq_lens_buf.data_ptr()
+    assert decode.cp_history_seq_len.data_ptr() == history_seq_lens_buf.data_ptr()
+    assert seq_lens_buf[2:].tolist() == [0, 0]
+    assert history_seq_lens_buf[3:].tolist() == [0]
+
+
+def test_mla_dcp_builder_partitions_device_lengths_without_host_mirror() -> None:
+    builder = AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder)
+    builder.num_decodes = 1
+    builder.dcp_size = 2
+    builder.dcp_rank = 0
+    builder.cp_local_block_size = 4
+    builder.dcp_device_lengths = True
+    builder._dcp_seq_lens_buf = torch.zeros(8, dtype=torch.int32)
+    builder._dcp_history_seq_lens_buf = torch.zeros(8, dtype=torch.int32)
+    decode = AscendMLADCPDecodeMetadata(
+        input_positions=torch.arange(3),
+        block_table=torch.ones((1, 2), dtype=torch.int32),
+        seq_lens=torch.tensor([21], dtype=torch.int32),
+        max_seq_lens=21,
+        seq_lens_list=[21],
+        actual_seq_lengths_q=[3],
+    )
+    # No host local-length mirror is supplied: the opt-in path must use the
+    # device sequence lengths and query offsets directly.
+    common = SimpleNamespace(
+        seq_lens=torch.tensor([21, 18], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 3, 5], dtype=torch.int32),
+    )
+
+    with patch.object(AscendMLAMetadataBuilder, "build_decode_metadata", return_value=decode):
+        result = builder.build_decode_metadata(0, common)
+
+    assert result is decode
+    assert isinstance(result.cp_seq_len, torch.Tensor)
+    assert isinstance(result.cp_history_seq_len, torch.Tensor)
+    assert result.cp_seq_len.tolist() == _local_dcp_lengths([21], 2, 0, 4)
+    assert result.cp_history_seq_len.tolist() == _local_dcp_lengths([18], 2, 0, 4)
+    assert result.cp_seq_len.data_ptr() == builder._dcp_seq_lens_buf.data_ptr()
+    assert result.cp_history_seq_len.data_ptr() == builder._dcp_history_seq_lens_buf.data_ptr()
+    assert result.dcp_mtp_attn_mask is None
+
+
 @pytest.mark.parametrize("num_prefills,dcp_size", [(1, 2), (31, 8)])
 def test_mla_dcp_v2_mixed_batch_survives_base_decode_length_slice(num_prefills, dcp_size) -> None:
     builder = AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder)
