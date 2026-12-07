@@ -12,6 +12,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as dflash2_specula
 
 import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa: F401
 from vllm_ascend.worker.v2.sample.gumbel import _gumbel_sample
+from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2CandidateSampler
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
 
@@ -126,7 +127,7 @@ def test_candidate_walk_preserves_conditional_scores_and_clears_old_cache(probab
     """Zero-temperature walks must preserve q along the chosen path for rejection."""
     max_reqs, num_reqs, steps, topk, vocab = 4, 3, 2, 4, 64
     device = "npu"
-    sampler = dflash2_speculator.CandidateSampler(max_reqs, steps, topk, torch.device(device))
+    sampler = AscendDFlash2CandidateSampler(max_reqs, steps, topk, torch.device(device))
     draft_logits, logits = _make_draft_logits(max_reqs, steps, vocab, device) if probabilistic else (None, None)
     mapping = torch.tensor([[2, 2], [0, 0], [-1, -1]], dtype=torch.int32, device=device).flatten()
     positions = torch.full((num_reqs * steps,), 10, dtype=torch.int32, device=device)
@@ -163,12 +164,77 @@ def test_candidate_walk_preserves_conditional_scores_and_clears_old_cache(probab
             torch.testing.assert_close(logits.cpu(), expected)
 
 
+def test_single_request_fused_walk_updates_sparse_logits():
+    """The one-request latency path must match the selector and q-cache contract."""
+    max_reqs, steps, topk, vocab = 2, 2, 2, 16
+    sampler = AscendDFlash2CandidateSampler(max_reqs, steps, topk, torch.device("npu"))
+    candidates = torch.tensor([[[11, 12], [13, 14]]], dtype=torch.int64, device="npu")
+    scores = torch.zeros((1, steps, topk, topk), dtype=torch.float32)
+    scores[0, 0, 0] = torch.tensor([0.0, 1.0])
+    scores[0, 1, 1] = torch.tensor([2.0, 0.0])
+    draft_logits, logits = _make_draft_logits(max_reqs, steps, vocab, "npu")
+    tokens = torch.empty((steps,), dtype=torch.int64, device="npu")
+
+    sampler.sample(
+        candidates,
+        scores.to("npu"),
+        1,
+        torch.tensor([10, 11], dtype=torch.int64, device="npu"),
+        torch.tensor([0, 0], dtype=torch.int64, device="npu"),
+        torch.zeros(max_reqs, dtype=torch.float32, device="npu"),
+        torch.arange(max_reqs, dtype=torch.int64, device="npu"),
+        tokens,
+        draft_logits,
+        use_fp64=False,
+    )
+
+    assert tokens.cpu().tolist() == [12, 13]
+    expected = torch.full((max_reqs, steps, vocab), -float("inf"))
+    expected[0, 0, 11:13] = torch.tensor([0.0, 1.0])
+    expected[0, 1, 13:15] = torch.tensor([2.0, 0.0])
+    torch.testing.assert_close(logits.cpu(), expected)
+
+
+def test_single_request_fused_probabilistic_cache_tracks_selected_predecessor():
+    max_reqs, steps, topk, vocab = 2, 2, 2, 16
+    sampler = AscendDFlash2CandidateSampler(max_reqs, steps, topk, torch.device("npu"))
+    candidates = torch.tensor([[[11, 12], [13, 14]]], dtype=torch.int64, device="npu")
+    scores = torch.tensor(
+        [[[[2.0, 0.0], [0.0, 2.0]], [[1.0, -1.0], [-1.0, 1.0]]]],
+        dtype=torch.float32,
+    )
+    draft_logits, logits = _make_draft_logits(max_reqs, steps, vocab, "npu")
+    tokens = torch.empty((steps,), dtype=torch.int64, device="npu")
+
+    sampler.sample(
+        candidates,
+        scores.to("npu"),
+        1,
+        torch.tensor([10, 11], dtype=torch.int64, device="npu"),
+        torch.tensor([0, 0], dtype=torch.int64, device="npu"),
+        torch.ones(max_reqs, dtype=torch.float32, device="npu"),
+        torch.arange(max_reqs, dtype=torch.int64, device="npu"),
+        tokens,
+        draft_logits,
+        use_fp64=False,
+    )
+
+    selected = tokens.cpu().tolist()
+    assert selected[0] in (11, 12)
+    assert selected[1] in (13, 14)
+    predecessor = candidates[0, 0].cpu().tolist().index(selected[0])
+    expected = torch.full((max_reqs, steps, vocab), -float("inf"))
+    expected[0, 0, 11:13] = scores[0, 0, 0]
+    expected[0, 1, 13:15] = scores[0, 1, predecessor]
+    torch.testing.assert_close(logits.cpu(), expected)
+
+
 @pytest.mark.parametrize("temperature", [0.5, 1.0, 2.0])
 def test_probabilistic_candidate_walk_matches_proposal_distribution(temperature):
     """The NPU walk must draw from the same softmax q supplied to rejection."""
     num_reqs, steps, topk = 8192, 1, 4
     device = "npu"
-    sampler = dflash2_speculator.CandidateSampler(num_reqs, steps, topk, torch.device(device))
+    sampler = AscendDFlash2CandidateSampler(num_reqs, steps, topk, torch.device(device))
     unary = torch.tensor([-1.0, 0.0, 0.5, 1.0])
     scores = unary.expand(num_reqs, steps, topk, topk).contiguous().to(device)
     candidates = torch.arange(topk).expand(num_reqs, steps, topk).contiguous().to(device)
@@ -211,7 +277,7 @@ def test_probabilistic_candidate_walk_caches_realized_conditional_distribution(t
     """Each second-step proposal and cache must depend on the sampled predecessor."""
     num_reqs, steps, topk = 8192, 2, 2
     device = torch.device("npu")
-    sampler = dflash2_speculator.CandidateSampler(num_reqs, steps, topk, device)
+    sampler = AscendDFlash2CandidateSampler(num_reqs, steps, topk, device)
     start = torch.tensor([0.0, 0.5])
     transitions = torch.tensor([[1.0, -0.5], [-1.0, 0.5]])
     scores = torch.stack((start.expand(topk, topk), transitions)).expand(num_reqs, -1, -1, -1).contiguous()

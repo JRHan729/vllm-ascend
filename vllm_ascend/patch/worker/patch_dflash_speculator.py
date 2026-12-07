@@ -17,20 +17,9 @@
 #
 import vllm.v1.worker.gpu.spec_decode.dflash.cudagraph as cudagraph_module
 import vllm.v1.worker.gpu.spec_decode.dflash.speculator as speculator_module
-import vllm.v1.worker.gpu.spec_decode.dflash2.speculator as speculator2_module
 
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
-from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
-    _candidate_sampler_sample_ascend,
-    _selector_walk_kernel_ascend,
-)
 
 cudagraph_module.build_attn_metadata = build_attn_metadata
 speculator_module.DFlashCudaGraphManager = DFlashAclGraphManager
-
-# Use Ascend's int32 random path with the upstream stable Gumbel transform and
-# draft noise salt. Fuse the sparse q-cache refresh into the selector walk so
-# draft replay does not launch a second kernel for the cache update.
-speculator2_module._selector_walk_kernel = _selector_walk_kernel_ascend
-speculator2_module.CandidateSampler.sample = _candidate_sampler_sample_ascend
