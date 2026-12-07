@@ -2,3 +2,5 @@ pr: 8
 entries:
   - category: performance
     text: Kimi-K3.1 DFlash2 draft decoding can keep the device-side sequence-length fast path with DCP when the drafter uses MLA and target attention uses KDA, SFA, or SFA indexer, removing a per-decode-step device-to-host copy and event synchronization from the D instance.
+  - category: performance
+    text: Kimi-K3.1 DFlash2 draft decoding refreshes the sparse draft-logit cache inside the candidate walk when a step serves one request, so the step launches one fewer kernel. Batches of two or more requests keep the existing parallel cache fill.
