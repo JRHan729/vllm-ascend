@@ -188,6 +188,71 @@ def test_candidate_walk_preserves_conditional_scores_and_clears_old_cache(probab
             torch.testing.assert_close(logits.cpu(), expected)
 
 
+def test_single_request_fused_walk_updates_sparse_logits():
+    """The one-request latency path must match the selector and q-cache contract."""
+    max_reqs, steps, topk, vocab = 2, 2, 2, 16
+    sampler = dflash2_speculator.CandidateSampler(max_reqs, steps, topk, torch.device("npu"))
+    candidates = torch.tensor([[[11, 12], [13, 14]]], dtype=torch.int64, device="npu")
+    scores = torch.zeros((1, steps, topk, topk), dtype=torch.float32)
+    scores[0, 0, 0] = torch.tensor([0.0, 1.0])
+    scores[0, 1, 1] = torch.tensor([2.0, 0.0])
+    draft_logits, logits = _make_draft_logits(max_reqs, steps, vocab, "npu")
+    tokens = torch.empty((steps,), dtype=torch.int64, device="npu")
+
+    sampler.sample(
+        candidates,
+        scores.to("npu"),
+        1,
+        torch.tensor([10, 11], dtype=torch.int64, device="npu"),
+        torch.tensor([0, 0], dtype=torch.int64, device="npu"),
+        torch.zeros(max_reqs, dtype=torch.float32, device="npu"),
+        torch.arange(max_reqs, dtype=torch.int64, device="npu"),
+        tokens,
+        draft_logits,
+        use_fp64=False,
+    )
+
+    assert tokens.cpu().tolist() == [12, 13]
+    expected = torch.full((max_reqs, steps, vocab), -float("inf"))
+    expected[0, 0, 11:13] = torch.tensor([0.0, 1.0])
+    expected[0, 1, 13:15] = torch.tensor([2.0, 0.0])
+    torch.testing.assert_close(logits.cpu(), expected)
+
+
+def test_single_request_fused_probabilistic_cache_tracks_selected_predecessor():
+    max_reqs, steps, topk, vocab = 2, 2, 2, 16
+    sampler = dflash2_speculator.CandidateSampler(max_reqs, steps, topk, torch.device("npu"))
+    candidates = torch.tensor([[[11, 12], [13, 14]]], dtype=torch.int64, device="npu")
+    scores = torch.tensor(
+        [[[[2.0, 0.0], [0.0, 2.0]], [[1.0, -1.0], [-1.0, 1.0]]]],
+        dtype=torch.float32,
+    )
+    draft_logits, logits = _make_draft_logits(max_reqs, steps, vocab, "npu")
+    tokens = torch.empty((steps,), dtype=torch.int64, device="npu")
+
+    sampler.sample(
+        candidates,
+        scores.to("npu"),
+        1,
+        torch.tensor([10, 11], dtype=torch.int64, device="npu"),
+        torch.tensor([0, 0], dtype=torch.int64, device="npu"),
+        torch.ones(max_reqs, dtype=torch.float32, device="npu"),
+        torch.arange(max_reqs, dtype=torch.int64, device="npu"),
+        tokens,
+        draft_logits,
+        use_fp64=False,
+    )
+
+    selected = tokens.cpu().tolist()
+    assert selected[0] in (11, 12)
+    assert selected[1] in (13, 14)
+    predecessor = candidates[0, 0].cpu().tolist().index(selected[0])
+    expected = torch.full((max_reqs, steps, vocab), -float("inf"))
+    expected[0, 0, 11:13] = scores[0, 0, 0]
+    expected[0, 1, 13:15] = scores[0, 1, predecessor]
+    torch.testing.assert_close(logits.cpu(), expected)
+
+
 @pytest.mark.parametrize("temperature", [0.5, 1.0, 2.0])
 def test_probabilistic_candidate_walk_matches_proposal_distribution(temperature):
     """The NPU walk must draw from the same softmax q supplied to rejection."""

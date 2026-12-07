@@ -34,6 +34,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
+import vllm_ascend.worker.v2.spec_decode.dflash2.speculator as dflash2_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode import init_speculator, pcp_utils
@@ -42,6 +43,7 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     draft_metadata_request_count,
 )
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
+    _candidate_sampler_sample_ascend,
     AscendDFlash2Speculator,
     _selector_walk_kernel_ascend,
 )
@@ -295,6 +297,45 @@ def test_patch_swaps_upstream_selector_walk_kernel():
     import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa: F401
 
     assert upstream._selector_walk_kernel is _selector_walk_kernel_ascend
+    assert upstream.CandidateSampler.sample is _candidate_sampler_sample_ascend
+
+
+@pytest.mark.parametrize("with_row_mapping", [False, True])
+def test_ascend_candidate_sampler_fuses_sparse_cache_refresh(monkeypatch, with_row_mapping):
+    sampler = SimpleNamespace(
+        num_steps=2,
+        top_k=4,
+        scores=torch.empty(2, 2, 4, dtype=torch.float32),
+        cached_candidate_ids=torch.zeros(2, 2, 4, dtype=torch.int64),
+    )
+    logits = torch.empty(2, 2, 16, dtype=torch.float32)
+    if with_row_mapping:
+        logits = SimpleNamespace(values=logits, row_mapping=torch.tensor([1, 0], dtype=torch.int32))
+
+    launch = MagicMock()
+    kernel = MagicMock()
+    kernel.__getitem__.return_value = launch
+    monkeypatch.setattr(dflash2_module, "_selector_walk_and_cache_kernel_ascend", kernel)
+
+    _candidate_sampler_sample_ascend(
+        sampler,
+        candidate_ids=torch.zeros(1, 2, 4, dtype=torch.int64),
+        scores=torch.zeros(1, 2, 4, 4, dtype=torch.float32),
+        num_reqs=1,
+        sample_pos=torch.zeros(4, dtype=torch.int64),
+        idx_mapping=torch.zeros(4, dtype=torch.int64),
+        temperature=torch.zeros(2),
+        seeds=torch.zeros(2, dtype=torch.int64),
+        draft_tokens=torch.zeros(2, dtype=torch.int64),
+        draft_logits=logits,
+        use_fp64=False,
+    )
+
+    kernel.__getitem__.assert_called_once_with((1,))
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["HAS_DRAFT_LOGITS"] is True
+    assert launch.call_args.kwargs["HAS_ROW_MAPPING"] is with_row_mapping
+    assert launch.call_args.args[8] is (logits.values if with_row_mapping else logits)
 
 
 def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(monkeypatch, tmp_path):
