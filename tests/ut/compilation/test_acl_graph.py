@@ -1086,7 +1086,25 @@ def test_mla_dcp_full_provider_refreshes_and_pads_lengths(as_tensor, num_tokens,
     provider = MLADCPParamProvider("layer", CPKVScope.FULL, num_tokens)
 
     assert provider.layer_name == ("layer", CPKVScope.FULL)
-    assert provider.resolve({"layer": SimpleNamespace(decode=decode)}) == {"actual_seq_kvlen": expected}
+    resolved = provider.resolve({"layer": SimpleNamespace(decode=decode)})["actual_seq_kvlen"]
+    if as_tensor:
+        # A device view stays on device: converting it to a list would
+        # reintroduce the per-step synchronization the device path removes.
+        assert resolved.tolist() == expected
+    else:
+        assert resolved == expected
+
+
+def test_mla_dcp_full_provider_extends_persistent_buffer_view():
+    buffer = torch.zeros(4, dtype=torch.int32)
+    buffer[:2] = torch.tensor([2, 3], dtype=torch.int32)
+    decode = SimpleNamespace(cp_seq_len=buffer[:1], cp_seq_len_buffer=buffer)
+    provider = MLADCPParamProvider("layer", CPKVScope.FULL, 3)
+
+    resolved = provider.resolve({"layer": SimpleNamespace(decode=decode)})["actual_seq_kvlen"]
+
+    assert resolved.data_ptr() == buffer.data_ptr()
+    assert resolved.tolist() == [2, 3, 0]
 
 
 @pytest.mark.parametrize("scope", [CPKVScope.HISTORY, CPKVScope.CURRENT])
@@ -1108,7 +1126,12 @@ def test_mla_dcp_split_provider_binds_current_metadata(scope):
 
     assert updated.kwargs["query"] is query
     assert updated.kwargs["actual_seq_qlen"] == [1, 2]
-    assert updated.kwargs["actual_seq_kvlen"] == ([3, 4] if scope is CPKVScope.HISTORY else [1, 2])
+    kv_lens = updated.kwargs["actual_seq_kvlen"]
+    if scope is CPKVScope.HISTORY:
+        # The device partition reaches the update as a tensor view, un-copied.
+        assert isinstance(kv_lens, torch.Tensor) and kv_lens.tolist() == [3, 4]
+    else:
+        assert kv_lens == [1, 2]
     assert updated.kwargs["block_table"] is (table if scope is CPKVScope.HISTORY else None)
     assert task.kwargs["actual_seq_kvlen"] == [0, 0]
 

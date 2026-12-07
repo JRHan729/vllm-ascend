@@ -2633,6 +2633,54 @@ def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend):
     assert runner._can_skip_spec_cpu_length_sync() is False
 
 
+def _attach_dcp_mla_builders(runner, draft_builder_count=1):
+    from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPMetadataBuilder
+
+    runner.parallel_config.decode_context_parallel_size = 16
+    draft_group = runner.attn_groups[-1][0]
+    draft_group.metadata_builders = [
+        AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder) for _ in range(draft_builder_count)
+    ]
+    return draft_group.metadata_builders
+
+
+@pytest.mark.parametrize("kv_role", [None, "kv_consumer"])
+def test_kimi_dflash2_device_lengths_switch_dcp_builders(kv_role):
+    # DCP partitions lengths per rank, so the fast path additionally requires
+    # every MLA DCP builder to serve device partitions.
+    runner = _kimi_dflash_device_length_runner()
+    if kv_role is not None:
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_role=kv_role)
+    builders = _attach_dcp_mla_builders(runner, draft_builder_count=2)
+    runner.initialize_spec_cpu_length_sync()
+    assert runner._can_skip_spec_cpu_length_sync() is True
+    assert all(builder.dcp_device_lengths for builder in builders)
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    ["draft_backend", "no_builders", "host_only_builders", "partial_builders"],
+)
+def test_kimi_dflash2_dcp_device_length_policy_falls_back(unsupported):
+    from vllm_ascend.attention.mla_v1 import AscendMLAMetadataBuilder
+
+    runner = _kimi_dflash_device_length_runner()
+    _attach_dcp_mla_builders(runner)
+    if unsupported == "draft_backend":
+        runner.speculator.attn_backends = {"draft": AscendFlashAttentionBackend}
+    elif unsupported == "no_builders":
+        runner.attn_groups[-1][0].metadata_builders = []
+    elif unsupported == "partial_builders":
+        runner.speculator.attn_backends["draft.1"] = AscendMLABackend
+        draft_group = [SimpleNamespace(backend=AscendMLABackend, layer_names=["draft.1"])]
+        runner.speculator.attn_groups.append(draft_group)
+        runner.attn_groups.append(draft_group)
+    else:
+        runner.attn_groups[-1][0].metadata_builders = [AscendMLAMetadataBuilder.__new__(AscendMLAMetadataBuilder)]
+    runner.initialize_spec_cpu_length_sync()
+    assert runner._can_skip_spec_cpu_length_sync() is False
+
+
 @pytest.mark.parametrize(
     "unsupported",
     [
