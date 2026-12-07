@@ -422,3 +422,93 @@ def test_dcp_target_and_draft_owners_register_before_compilation(a3):
     ]
     assert all(case["scatter_size"] == 4 and case["pcp_size"] == 2 for case in registered)
     assert [case["masked_output"] for case in registered] == [False, a3]
+
+
+@patch("vllm_ascend.ops.triton.spec_decode.dflash2_selector.register_dflash2_selector_warmup")
+@patch.object(kw, "HAS_TRITON", True)
+def test_dflash2_selector_registration_uses_drafter_shape(mock_register):
+    """The selector key space comes from the loaded drafter, not the target."""
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+
+    from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
+
+    worker, registry = _make_worker()
+    speculator = MagicMock()
+    speculator.__class__ = AscendDFlash2Speculator  # isinstance() passes
+    speculator.num_speculative_steps = 7
+    speculator.top_k = 8
+    worker.model_runner.speculator = speculator
+
+    observed = []
+    mock_register.side_effect = lambda **kwargs: observed.append(
+        JitWarmupRegistry._active.get() is registry
+    )
+
+    assert kw._register_dflash2_selector_warmup(worker) is True
+    mock_register.assert_called_once_with(num_steps=7, top_k=8)
+    # The window must stay open while the owners register, or the registry drops
+    # the keys and the kernels compile lazily inside graph capture.
+    assert observed == [True]
+
+
+@patch("vllm_ascend.ops.triton.spec_decode.dflash2_selector.register_dflash2_selector_warmup")
+@patch.object(kw, "HAS_TRITON", True)
+def test_dflash2_selector_registration_skips_unsupported_runners(mock_register):
+    """Only a loaded DFlash2 drafter inside a registry window registers keys."""
+    from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
+
+    worker, _ = _make_worker()
+    speculator = MagicMock()
+    speculator.__class__ = AscendDFlash2Speculator  # isinstance() passes
+    speculator.num_speculative_steps = 7
+    speculator.top_k = 8
+
+    # No drafter at all (target-only run).
+    assert kw._register_dflash2_selector_warmup(worker) is False
+
+    # A drafter that is not DFlash2 (MTP, plain DFlash, ...).
+    worker.model_runner.speculator = object()
+    assert kw._register_dflash2_selector_warmup(worker) is False
+
+    # DFlash2 without a runner registry (v1 runner): nothing can collect keys.
+    worker.model_runner.speculator = speculator
+    del worker.model_runner.jit_warmup_registry
+    assert kw._register_dflash2_selector_warmup(worker) is False
+
+    mock_register.assert_not_called()
+
+
+@patch.object(kw, "HAS_TRITON", True)
+def test_kernel_warmup_reports_dflash2_registration():
+    """The DFlash2 selector owners survive pruning and reach compilation."""
+    from vllm_ascend.ops.triton.spec_decode import dflash2_selector as sel
+    from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
+
+    worker, registry = _make_worker()
+    calls = []
+    real_register = sel.register_dflash2_selector_warmup
+
+    def register(*, num_steps, top_k):
+        calls.append((num_steps, top_k))
+        real_register(num_steps=num_steps, top_k=top_k)
+
+    speculator = MagicMock()
+    speculator.__class__ = AscendDFlash2Speculator  # isinstance() passes
+    speculator.num_speculative_steps = 7
+    speculator.top_k = 8
+    worker.model_runner.speculator = speculator
+    with (
+        patch.object(kw, "_register_dspark_swa_indices_warmup", return_value=0),
+        patch.object(sel, "register_dflash2_selector_warmup", side_effect=register),
+    ):
+        registry.warmup = MagicMock()
+        kw.kernel_warmup(worker)
+
+    assert calls == [(7, 8)]
+    # Both selector owners survive the non-Ascend pruning and are compiled.
+    assert set(registry._registrations) == {
+        sel._DFLASH2_SELECTOR_WALK_KERNEL,
+        sel._DFLASH2_SELECTOR_CACHE_KERNEL,
+    }
+    registry.warmup.assert_called_once()
+

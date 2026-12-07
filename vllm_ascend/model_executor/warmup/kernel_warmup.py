@@ -169,6 +169,34 @@ def _register_dcp_warmup(worker: NPUWorker) -> None:
             )
 
 
+def _register_dflash2_selector_warmup(worker: NPUWorker) -> bool:
+    """Register DFlash2 selector variants after the drafter is loaded.
+
+    The selector constexprs only exist once the drafter (and therefore its
+    ``top_k``/``num_speculative_steps``) is built, so this runs here rather
+    than during speculator construction.
+    """
+    speculator = getattr(worker.model_runner, "speculator", None)
+    if speculator is None or not hasattr(worker.model_runner, "jit_warmup_registry"):
+        return False
+
+    from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
+
+    if not isinstance(speculator, AscendDFlash2Speculator):
+        return False
+
+    from vllm_ascend.ops.triton.spec_decode.dflash2_selector import (
+        register_dflash2_selector_warmup,
+    )
+
+    with worker.model_runner.jit_warmup_registry.activate():
+        register_dflash2_selector_warmup(
+            num_steps=speculator.num_speculative_steps,
+            top_k=speculator.top_k,
+        )
+    return True
+
+
 def _prune_unlaunchable_registrations(registry) -> int:
     """Drop registrations whose kernels cannot compile on NPU.
 
@@ -212,11 +240,13 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
     _register_dcp_warmup(worker)
     dspark_registered = _register_dspark_swa_indices_warmup(worker)
+    dflash2_registered = _register_dflash2_selector_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
-    if dspark_registered or pruned:
+    if dspark_registered or dflash2_registered or pruned:
         logger.info(
-            "JIT warmup registrations adjusted: %d dspark group(s) added, %d non-Ascend registration(s) pruned.",
+            "JIT warmup registrations adjusted: %d dspark group(s), DFlash2 selector=%s, %d non-Ascend registration(s) pruned.",
             dspark_registered,
+            dflash2_registered,
             pruned,
         )
 
