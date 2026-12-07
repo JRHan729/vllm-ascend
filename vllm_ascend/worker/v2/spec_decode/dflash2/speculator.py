@@ -15,95 +15,104 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.sample.gumbel import _DRAFT_NOISE_SALT, _log1p_neg_stable, spec_step_seed, tl_rand32
-from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+import torch
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+    CandidateSampler,
+    DFlash2Speculator,
+)
 
+from vllm_ascend.ops.triton.spec_decode.dflash2_selector import (
+    selector_walk_and_cache_npu,
+    selector_walk_npu,
+)
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
 
 
-@triton.jit
-def _selector_walk_kernel_ascend(
-    scores_ptr,
-    candidate_ptr,
-    sample_pos_ptr,
-    req_state_ptr,
-    temperature_ptr,
-    seeds_ptr,
-    tokens_ptr,
-    realized_scores_ptr,
-    num_steps: tl.constexpr,
-    top_k: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    SAMPLE_PROBABILISTIC: tl.constexpr,
-    USE_FP64: tl.constexpr,
-):
-    """Ascend variant of upstream ``_selector_walk_kernel``.
-
-    The upstream stable ``log1p(-u)`` helper avoids libdevice log1p and
-    preserves the positive Gumbel tail for small uniform draws.
-    The signature mirrors upstream so the shared ``CandidateSampler`` can
-    call it unmodified:
-    ``SAMPLE_PROBABILISTIC`` gates greedy vs. probabilistic, and ``USE_FP64``
-    is rejected via ``tl.static_assert`` (NPU Triton has no fp64
-    philox/rand path), matching the other vllm_ascend gumbel kernels.
-    """
-    tl.static_assert(not USE_FP64, "fp64 gumbel is not supported on NPU")
-    row = tl.program_id(0)
-    offsets = tl.arange(0, BLOCK_K)
-    mask = offsets < top_k
-    req_state = tl.load(req_state_ptr + row * num_steps)
-    valid = req_state >= 0
-    temperature = tl.load(temperature_ptr + req_state, mask=valid, other=0.0)
-    seed = tl.load(seeds_ptr + req_state, mask=valid, other=0)
-    # Match upstream: a non-probabilistic draft is always greedy, regardless
-    # of the request temperature
-    effective_temp = temperature if SAMPLE_PROBABILISTIC else 0.0
-    previous = 0
-    for step in range(num_steps):
-        flat = row * num_steps + step
-        score_base = (flat * top_k + previous) * top_k
-        scores = tl.load(
-            scores_ptr + score_base + offsets,
-            mask=mask & valid,
-            other=float("-inf"),
-        ).to(tl.float32)
-        candidate_base = flat * top_k
-        candidates = tl.load(
-            candidate_ptr + candidate_base + offsets,
-            mask=mask & valid,
-            other=0,
-        )
-
-        if effective_temp == 0.0:
-            # torch.argmax picks the first NaN even when another candidate is +inf.
-            is_nan = scores != scores
-            choice_scores = tl.where(tl.max(is_nan.to(tl.int32), axis=0) != 0, is_nan.to(tl.float32), scores)
-        else:
-            # Verification uses a probability-ratio test, so draft and target
-            # draws must use independent noise streams, as in Ascend's sampler.
-            position = tl.load(sample_pos_ptr + flat) - 1 + _DRAFT_NOISE_SALT
-            # Int32 offsets select the 32-bit Philox counter path, which
-            # consumes both halves of the seed.
-            step_seed = spec_step_seed(seed, step)
-            gumbel_seed = tl.randint(step_seed, position.to(tl.int32))
-            uniform = tl_rand32(gumbel_seed, candidates.to(tl.int32), includes_zero=False)
-            noise = -tl.log(-_log1p_neg_stable(uniform))
-            sampled_scores = scores / effective_temp + noise
-            # An all-NaN proposal ties at -inf and selects the first candidate.
-            choice_scores = tl.where(sampled_scores == sampled_scores, sampled_scores, -float("inf"))
-
-        _, index = tl.max(tl.where(mask, choice_scores, -float("inf")), axis=0, return_indices=True)
-        tl.store(
-            realized_scores_ptr + candidate_base + offsets,
+def _candidate_sampler_sample_ascend(
+    self,
+    candidate_ids,
+    scores,
+    num_reqs,
+    sample_pos,
+    idx_mapping,
+    temperature,
+    seeds,
+    draft_tokens,
+    draft_logits,
+    use_fp64,
+) -> None:
+    """Fuse the single-request selector walk and sparse q-cache refresh."""
+    candidate_ids = candidate_ids.contiguous()
+    scores = scores.contiguous()
+    sample_pos = sample_pos.contiguous()
+    idx_mapping = idx_mapping.contiguous()
+    if num_reqs != 1:
+        # Preserve the more parallel per-step cache fill for multi-request
+        # batches; the fused path targets single-request TPOT.
+        selector_walk_npu(
             scores,
-            mask=mask & valid,
+            candidate_ids,
+            sample_pos,
+            idx_mapping,
+            temperature,
+            seeds,
+            draft_tokens,
+            self.scores,
+            num_reqs=num_reqs,
+            num_steps=self.num_steps,
+            top_k=self.top_k,
+            sample_probabilistic=draft_logits is not None,
+            use_fp64=use_fp64,
         )
-        token = tl.load(candidate_ptr + candidate_base + index, mask=valid, other=0)
-        tl.store(tokens_ptr + flat, token, mask=valid)
-        previous = index
+        if draft_logits is not None:
+            self._cache_draft_logits(
+                candidate_ids,
+                num_reqs * self.num_steps,
+                idx_mapping,
+                draft_logits,
+            )
+        return
+
+    has_draft_logits = draft_logits is not None
+    if isinstance(draft_logits, torch.Tensor):
+        draft_logits_values = draft_logits
+        row_mapping = None
+    elif has_draft_logits:
+        draft_logits_values = draft_logits.values
+        row_mapping = getattr(draft_logits, "row_mapping", None)
+    else:
+        # Compile-time-disabled cache pointers still need valid tensor args.
+        draft_logits_values = self.scores
+        row_mapping = idx_mapping
+
+    selector_walk_and_cache_npu(
+        scores,
+        candidate_ids,
+        sample_pos,
+        idx_mapping,
+        temperature,
+        seeds,
+        draft_tokens,
+        self.scores,
+        draft_logits_values,
+        idx_mapping if row_mapping is None else row_mapping,
+        self.cached_candidate_ids,
+        draft_logits_values.stride(0) if has_draft_logits else 0,
+        draft_logits_values.stride(1) if has_draft_logits else 0,
+        num_steps=self.num_steps,
+        top_k=self.top_k,
+        use_fp64=use_fp64,
+        has_draft_logits=has_draft_logits,
+        has_row_mapping=row_mapping is not None and has_draft_logits,
+    )
+
+
+class AscendDFlash2CandidateSampler(CandidateSampler):
+    """Runs the Ascend selector walk and its single-request cache update."""
+
+    sample = _candidate_sampler_sample_ascend
 
 
 class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
@@ -126,3 +135,13 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
     # The model's compute_candidates aligns DP rows and exchanges TopK
     # candidates directly, without going through sample_draft.
     _lmhead_tp_sample_draft_supported = True
+
+    def __init__(self, vllm_config, device):
+        super().__init__(vllm_config, device)
+        # Replace the upstream sampler on this Ascend instance only.
+        self.candidate_sampler = AscendDFlash2CandidateSampler(
+            self.max_num_reqs,
+            self.num_speculative_steps,
+            self.top_k,
+            device,
+        )

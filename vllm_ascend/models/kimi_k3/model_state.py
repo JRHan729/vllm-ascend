@@ -37,12 +37,11 @@ class AscendKimiModelState(AscendMambaHybridModelState):
 
     @staticmethod
     def _dflash2_uses_device_lengths(runner: "NPUModelRunner") -> bool:
-        if (
-            runner.parallel_config.decode_context_parallel_size != 1
-            or runner.vllm_config.kv_transfer_config is not None
-        ):
-            return False
-
+        # Length consumers must read rejection-corrected counts. Under KV
+        # transfer the connectors move whole cache blocks by block table and
+        # the Mooncake SFA adapter reads the scheduler's optimistic
+        # `num_computed_tokens_np`, which no length policy refreshes, and
+        # DSpark already skips the host sync under P/D for this model.
         from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
         from vllm_ascend.attention.mla_v1 import AscendMLABackend
@@ -64,11 +63,43 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             for group in groups
             if any(name not in draft_layers for name in group.layer_names)
         }
-        return bool(target_backends) and target_backends <= {
+        if not target_backends or not target_backends <= {
             KimiKDAHostMetadataBackend,
             AscendSFABackend,
             AscendSFAIndexerBackend,
-        }
+        }:
+            return False
+
+        # DCP partitions sequence lengths into each rank's local history
+        # (`cp_seq_len`, `cp_history_seq_len`). A stale optimistic host mirror
+        # would overstate those shards and let the draft read KV beyond the
+        # accepted prefix, so context parallelism additionally requires an MLA
+        # draft whose DCP builders partition the authoritative device lengths.
+        # Switch over every builder that can produce DCP decode metadata: a
+        # partial switch would mix exact device shards with optimistic host
+        # shards.
+        if runner.parallel_config.decode_context_parallel_size > 1:
+            from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPMetadataBuilder
+
+            if set(draft_layers.values()) != {AscendMLABackend}:
+                return False
+            draft_groups = [
+                group
+                for groups in [*runner.attn_groups, *getattr(drafter, "attn_groups", [])]
+                for group in groups
+                if any(name in draft_layers for name in group.layer_names)
+            ]
+            if not draft_groups:
+                return False
+            mla_dcp_builders = []
+            for group in draft_groups:
+                builders = getattr(group, "metadata_builders", [])
+                if not builders or any(not isinstance(builder, AscendMlaDCPMetadataBuilder) for builder in builders):
+                    return False
+                mla_dcp_builders.extend(builders)
+            for builder in mla_dcp_builders:
+                builder.dcp_device_lengths = True
+        return True
 
     def _a3_dspark_uses_device_lengths(self, runner: "NPUModelRunner") -> bool:
         draft = runner.speculator
