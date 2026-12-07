@@ -34,7 +34,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
-import vllm_ascend.worker.v2.spec_decode.dflash2.speculator as dflash2_module
+import vllm_ascend.ops.triton.spec_decode.dflash2_selector as dflash2_selector_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode import init_speculator, pcp_utils
@@ -45,7 +45,6 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
     _candidate_sampler_sample_ascend,
     AscendDFlash2Speculator,
-    _selector_walk_kernel_ascend,
 )
 
 try:
@@ -291,13 +290,32 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
         torch.testing.assert_close(metadata.block_tables[:num_reqs, 0], torch.tensor(order, dtype=torch.int32))
 
 
-def test_patch_swaps_upstream_selector_walk_kernel():
+def test_ascend_candidate_sampler_overrides_only_its_instance_type():
     import vllm.v1.worker.gpu.spec_decode.dflash2.speculator as upstream
 
-    import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa: F401
+    from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
+        AscendDFlash2CandidateSampler,
+    )
 
-    assert upstream._selector_walk_kernel is _selector_walk_kernel_ascend
-    assert upstream.CandidateSampler.sample is _candidate_sampler_sample_ascend
+    assert issubclass(AscendDFlash2CandidateSampler, upstream.CandidateSampler)
+    assert AscendDFlash2CandidateSampler.sample is _candidate_sampler_sample_ascend
+
+
+def test_ascend_dflash2_speculator_installs_ascend_candidate_sampler(monkeypatch):
+    from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import CandidateSampler, DFlash2Speculator
+
+    def initialize(self, _vllm_config, device):
+        self.max_num_reqs = 2
+        self.num_speculative_steps = 3
+        self.top_k = 4
+        self.candidate_sampler = CandidateSampler(2, 3, 4, device)
+
+    monkeypatch.setattr(DFlash2Speculator, "__init__", initialize)
+    speculator = AscendDFlash2Speculator(object(), torch.device("cpu"))
+
+    assert isinstance(speculator.candidate_sampler, AscendDFlash2CandidateSampler)
+    assert speculator.candidate_sampler.num_steps == 3
+    assert speculator.candidate_sampler.top_k == 4
 
 
 @pytest.mark.parametrize("with_row_mapping", [False, True])
@@ -313,9 +331,7 @@ def test_ascend_candidate_sampler_fuses_sparse_cache_refresh(monkeypatch, with_r
         logits = SimpleNamespace(values=logits, row_mapping=torch.tensor([1, 0], dtype=torch.int32))
 
     launch = MagicMock()
-    kernel = MagicMock()
-    kernel.__getitem__.return_value = launch
-    monkeypatch.setattr(dflash2_module, "_selector_walk_and_cache_kernel_ascend", kernel)
+    monkeypatch.setattr(dflash2_selector_module, "_DFLASH2_SELECTOR_CACHE_KERNEL", launch)
 
     _candidate_sampler_sample_ascend(
         sampler,
@@ -331,11 +347,47 @@ def test_ascend_candidate_sampler_fuses_sparse_cache_refresh(monkeypatch, with_r
         use_fp64=False,
     )
 
-    kernel.__getitem__.assert_called_once_with((1,))
-    launch.assert_called_once()
-    assert launch.call_args.kwargs["HAS_DRAFT_LOGITS"] is True
-    assert launch.call_args.kwargs["HAS_ROW_MAPPING"] is with_row_mapping
-    assert launch.call_args.args[8] is (logits.values if with_row_mapping else logits)
+    call = launch.call_args
+    assert call is not None
+    assert call.kwargs["has_draft_logits"] is True
+    assert call.kwargs["has_row_mapping"] is with_row_mapping
+    assert call.kwargs["num_steps"] == 2
+    assert call.kwargs["top_k"] == 4
+    assert call.args[8] is (logits.values if with_row_mapping else logits)
+    logits_values = logits.values if with_row_mapping else logits
+    assert call.args[11] == logits_values.stride(0)
+    assert call.args[12] == logits_values.stride(1)
+
+
+def test_ascend_candidate_sampler_multi_request_keeps_separate_cache_fill(monkeypatch):
+    """Batched drafting keeps the parallel cache-fill launch instead of fusing."""
+    sampler = SimpleNamespace(
+        num_steps=2,
+        top_k=4,
+        scores=torch.empty(3, 2, 4, dtype=torch.float32),
+        cached_candidate_ids=torch.zeros(3, 2, 4, dtype=torch.int64),
+        _cache_draft_logits=MagicMock(),
+    )
+    walk = MagicMock()
+    monkeypatch.setattr(dflash2_selector_module, "_DFLASH2_SELECTOR_WALK_KERNEL", walk)
+
+    _candidate_sampler_sample_ascend(
+        sampler,
+        candidate_ids=torch.zeros(3, 2, 4, dtype=torch.int64),
+        scores=torch.zeros(3, 2, 4, 4, dtype=torch.float32),
+        num_reqs=3,
+        sample_pos=torch.zeros(6, dtype=torch.int64),
+        idx_mapping=torch.zeros(6, dtype=torch.int64),
+        temperature=torch.zeros(3),
+        seeds=torch.zeros(3, dtype=torch.int64),
+        draft_tokens=torch.zeros(6, dtype=torch.int64),
+        draft_logits=torch.empty(3, 2, 16, dtype=torch.float32),
+        use_fp64=False,
+    )
+
+    assert walk.call_args.kwargs["num_reqs"] == 3
+    assert walk.call_args.kwargs["sample_probabilistic"] is True
+    sampler._cache_draft_logits.assert_called_once()
 
 
 def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(monkeypatch, tmp_path):
