@@ -7,6 +7,7 @@ import torch
 import torch_npu
 from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group
+from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
@@ -385,6 +386,14 @@ class AscendMlaDCPMetadataBuilder(
     ) -> AscendMLADecodeMetadata:
         decode_metadata = super().build_decode_metadata(common_prefix_len, common_attn_metadata)
         assert isinstance(decode_metadata, AscendMLADCPDecodeMetadata)
+        logger.info_once(
+            "MLA DCP decode metadata: dcp_size=%d dcp_rank=%d interleave=%d device_lengths=%s num_decodes=%d",
+            self.dcp_size,
+            self.dcp_rank,
+            self.cp_local_block_size,
+            self.dcp_device_lengths,
+            self.num_decodes,
+        )
         if self.dcp_device_lengths:
             # The device lengths are rejection-corrected while the host mirror
             # may still be an optimistic upper bound, so partition the device
