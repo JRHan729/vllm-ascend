@@ -167,12 +167,12 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             if any(name not in draft.draft_attn_layer_names for name in group.layer_names)
             for builder in group.metadata_builders
         }
-        unsupported = sorted(builder.__name__ for builder in target_builders - supported)
+        unsupported = tuple(sorted(builder.__name__ for builder in target_builders - supported))
         logger.info_once(
             "Kimi DSpark length sync: dcp=%d target_builders=%s unsupported=%s",
             runner.parallel_config.decode_context_parallel_size,
-            sorted(builder.__name__ for builder in target_builders),
-            unsupported,
+            tuple(sorted(builder.__name__ for builder in target_builders)),
+            tuple(unsupported),
         )
         return bool(target_builders) and target_builders <= supported
 
