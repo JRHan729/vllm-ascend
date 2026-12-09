@@ -1578,6 +1578,15 @@ class NPUModelRunner(GPUModelRunner):
                 )
             )
         )
+        if self.parallel_config.decode_context_parallel_size > 1:
+            logger.info_once(
+                "DSpark host-count gate under DCP: kimi_k31_device_lengths=%s device_metadata=%s use_flashmla=%s "
+                "dcp=%d",
+                kimi_k31_device_lengths,
+                getattr(self.model_state, "device_metadata", None) is not None,
+                use_flashmla,
+                self.parallel_config.decode_context_parallel_size,
+            )
         if not kimi_k31_device_lengths and (
             self.model_config.architecture
             not in (
