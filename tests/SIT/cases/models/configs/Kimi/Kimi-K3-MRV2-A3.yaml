@@ -177,3 +177,12 @@ benchmarks:
     request_rate: 0
     baseline: 100
     threshold: 0.95
+
+test_content:
+  - spec_decode_acceptance
+
+acceptance_rate:
+  benchmark: acc_gpqa
+  # Placeholder values for local A3 measurement; replace before upstream submission.
+  baseline: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+  tolerance: 0.05
