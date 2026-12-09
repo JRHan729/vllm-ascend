@@ -184,5 +184,5 @@ test_content:
 acceptance_rate:
   benchmark: acc_gpqa
   # Placeholder values for local A3 measurement; replace before upstream submission.
-  baseline: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+  baseline: [0.91, 0.79, 0.69, 0.60, 0.52, 0.45, 0.38]
   tolerance: 0.05
