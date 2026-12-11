@@ -21,7 +21,12 @@ from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3Model,
     _resolve_layer_attention,
 )
-from vllm.model_executor.models.qwen3_dflash2 import DFlashGroupedConv as UpstreamDFlashGroupedConv
+from vllm.model_executor.models.qwen3_dflash2 import (
+    DFlashGroupedConv as UpstreamDFlashGroupedConv,
+)
+from vllm.model_executor.models.qwen3_dflash2 import (
+    dflash2_grouped_conv as upstream_dflash2_grouped_conv,
+)
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
@@ -70,10 +75,32 @@ def _grouped_conv(
 
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
+        base = self.base_kernel[side]
+        # Upstream selects its fused Triton op for CUDA. Reuse that same op on
+        # NPU only when its fixed inner-stride and dtype assumptions hold.
+        if (
+            hidden_states.device.type == "npu"
+            and hidden_states.ndim == 2
+            and hidden_states.shape[-1] == self.num_groups * self.group_size
+            and delta.shape == (hidden_states.shape[0], self.taps, self.num_groups)
+            and base.shape == (self.taps, hidden_states.shape[-1])
+            and hidden_states.stride(-1) == 1
+            and delta.stride(-1) == 1
+            and base.stride(-1) == 1
+            and hidden_states.dtype == delta.dtype == base.dtype
+            and hidden_states.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            return upstream_dflash2_grouped_conv(
+                hidden_states,
+                delta,
+                base,
+                self.block_size,
+                self.group_size,
+            )
         return _grouped_conv(
             hidden_states,
             delta,
-            self.base_kernel[side],
+            base,
             self.block_size,
             self.num_groups,
             self.group_size,

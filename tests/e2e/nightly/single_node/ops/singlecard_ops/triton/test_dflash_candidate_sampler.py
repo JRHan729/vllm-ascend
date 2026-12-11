@@ -15,6 +15,17 @@ from vllm_ascend.worker.v2.sample.gumbel import _gumbel_sample
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
 
+def _grouped_conv_fp32_reference(hidden_states, delta, base, block_size, num_reqs, num_groups, group_size, taps):
+    hidden = hidden_states.float().view(num_reqs, block_size, num_groups, group_size)
+    deltas = delta.float().view(num_reqs, block_size, taps, num_groups)
+    bases = base.float().view(taps, num_groups, group_size)
+    output = torch.zeros_like(hidden)
+    for position in range(block_size):
+        for tap in range(min(taps, position + 1)):
+            output[:, position] += (bases[tap] + deltas[:, position, tap, :, None]) * hidden[:, position - tap]
+    return output.flatten(0, 1).flatten(-2).to(hidden_states.dtype)
+
+
 @triton.jit
 def _stable_gumbel_kernel(uniform_ptr, output_ptr, size: tl.constexpr, BLOCK: tl.constexpr):
     offsets = tl.arange(0, BLOCK)
@@ -268,3 +279,69 @@ def test_probabilistic_candidate_walk_caches_realized_conditional_distribution(t
         observed = torch.bincount(returned, minlength=4).float() / returned.numel()
         tolerance = 5.0 * (0.25 / returned.numel()) ** 0.5
         torch.testing.assert_close(observed, target.cpu(), atol=tolerance, rtol=0.0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    ("num_reqs", "block_size", "num_groups", "group_size", "taps"),
+    [(3, 5, 4, 3, 4), (16, 8, 64, 16, 3), (2, 2, 1, 2, 4)],
+)
+def test_grouped_conv_npu_matches_fp32_reference(
+    monkeypatch, dtype, num_reqs, block_size, num_groups, group_size, taps
+):
+    """Keep the fused tap path accurate across block, tile, and dtype variants."""
+    from vllm_ascend.models import qwen3_dflash2
+
+    device = torch.device("npu")
+    rows = num_reqs * block_size
+    hidden_size = num_groups * group_size
+    hidden_states = torch.randn((rows, hidden_size), dtype=dtype, device=device)
+    delta = torch.randn((rows, taps, num_groups), dtype=dtype, device=device)
+    base = torch.randn((2, taps, hidden_size), dtype=dtype, device=device)
+    conv = SimpleNamespace(
+        base_kernel=base,
+        block_size=block_size,
+        num_groups=num_groups,
+        group_size=group_size,
+        taps=taps,
+    )
+    called = []
+    upstream_op = qwen3_dflash2.upstream_dflash2_grouped_conv
+
+    def observe_fastpath(*args):
+        called.append(True)
+        return upstream_op(*args)
+
+    monkeypatch.setattr(qwen3_dflash2, "upstream_dflash2_grouped_conv", observe_fastpath)
+    actual = qwen3_dflash2.DFlashGroupedConv._convolve(conv, hidden_states, delta, 0)
+    expected = _grouped_conv_fp32_reference(
+        hidden_states, delta, base[0], block_size, num_reqs, num_groups, group_size, taps
+    )
+
+    assert called == [True]
+    tolerance = 1e-2 if dtype is torch.bfloat16 else 1e-3 if dtype is torch.float16 else 1e-5
+    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+
+
+def test_grouped_conv_npu_keeps_nonfinite_taps_inside_each_request(monkeypatch):
+    """A masked cross-request tap must not leak NaN or Inf into the next request."""
+    from vllm_ascend.models import qwen3_dflash2
+
+    device = torch.device("npu")
+    hidden_states = torch.tensor(
+        [[1.0, 1.0], [torch.nan, torch.inf], [2.0, 3.0], [5.0, 7.0]],
+        device=device,
+    )
+    base = torch.ones((2, 2, 2), dtype=torch.float32, device=device)
+    delta = torch.zeros((4, 2, 1), dtype=torch.float32, device=device)
+    conv = SimpleNamespace(
+        base_kernel=base,
+        block_size=2,
+        num_groups=1,
+        group_size=2,
+        taps=2,
+    )
+
+    actual = qwen3_dflash2.DFlashGroupedConv._convolve(conv, hidden_states, delta, 0)
+
+    torch.testing.assert_close(actual[2:], torch.tensor([[2.0, 3.0], [7.0, 10.0]], device=device))
