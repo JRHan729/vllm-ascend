@@ -1,0 +1,7 @@
+pr: 15
+entries:
+  - category: performance
+    text: >-
+      DFlash2 draft execution on Ascend uses a fused grouped-convolution
+      operation for contiguous, matching-dtype inputs, avoiding separate
+      per-tap padding and masking operations. No configuration change is needed.
