@@ -317,10 +317,20 @@ def test_grouped_conv_npu_matches_fp32_reference(
     expected = _grouped_conv_fp32_reference(
         hidden_states, delta, base[0], block_size, num_reqs, num_groups, group_size, taps
     )
+    legacy = qwen3_dflash2._grouped_conv(
+        hidden_states.cpu(),
+        delta.cpu(),
+        base[0].cpu(),
+        block_size,
+        num_groups,
+        group_size,
+        taps,
+    )
 
     assert called == [True]
     tolerance = 1e-2 if dtype is torch.bfloat16 else 1e-3 if dtype is torch.float16 else 1e-5
     torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+    torch.testing.assert_close(actual.cpu(), legacy, rtol=tolerance, atol=tolerance)
 
 
 def test_grouped_conv_npu_keeps_nonfinite_taps_inside_each_request(monkeypatch):
