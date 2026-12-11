@@ -199,6 +199,8 @@ def _score_edges(
 # Compiled device operations still participate in an active outer draft capture.
 @support_torch_compile
 class CandidateSelector(nn.Module):
+    _supports_factorized_walk = True
+
     def __init__(
         self,
         hidden_size: int,
@@ -228,7 +230,9 @@ class CandidateSelector(nn.Module):
         unary_logits: torch.Tensor,
         hidden_states: torch.Tensor,
         anchor_token_ids: torch.Tensor,
+        return_projected_hidden: bool = False,
     ) -> torch.Tensor:
+        """Score every edge or return projected hidden states for a sequential walk."""
         # hidden_states is [num_reqs, num_steps, H]. NPU unquantized_gemm's Dynamo
         # fake is 2D-only, so flatten to [tokens, H], project, then restore (B, L).
         # torch._check ties independently marked dynamic batch dims so
@@ -237,6 +241,8 @@ class CandidateSelector(nn.Module):
         torch._check(hidden_states.shape[1] == candidate_ids.shape[1])
         hidden = self.hidden_projection(hidden_states.flatten(0, 1))
         hidden = hidden.view(*hidden_states.shape[:-1], -1)
+        if return_projected_hidden:
+            return hidden
         return _score_edges(
             self.predecessor_codebook,
             self.successor_codebook,

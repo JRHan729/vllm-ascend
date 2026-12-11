@@ -42,7 +42,9 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
+    AscendDFlash2CandidateSampler,
     AscendDFlash2Speculator,
+    _FactorizedDFlash2Scores,
     _selector_walk_kernel_ascend,
 )
 
@@ -294,6 +296,36 @@ def test_patch_swaps_upstream_selector_walk_kernel():
     import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa: F401
 
     assert upstream._selector_walk_kernel is _selector_walk_kernel_ascend
+
+
+def test_dflash2_score_candidates_returns_factorized_selector_inputs():
+    class FactorizedSelector:
+        _supports_factorized_walk = True
+
+        def __init__(self):
+            self.predecessor_codebook = torch.arange(24, dtype=torch.float32).view(6, 4)
+            self.successor_codebook = torch.arange(24, dtype=torch.float32).view(6, 4) + 1
+
+        def __call__(self, candidate_ids, unary_logits, hidden_states, anchor_token_ids, return_projected_hidden):
+            assert return_projected_hidden is True
+            assert anchor_token_ids.tolist() == [0, 3]
+            return hidden_states
+
+    speculator = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
+    speculator.candidate_sampler = AscendDFlash2CandidateSampler(2, 2, 3, torch.device("cpu"))
+    speculator.model = SimpleNamespace(model=SimpleNamespace(candidate_selector=FactorizedSelector()))
+    speculator.input_buffers = SimpleNamespace(input_ids=torch.arange(6, dtype=torch.int64))
+    speculator.num_query_per_req = 3
+    candidate_ids = torch.zeros((2, 2, 3), dtype=torch.int64)
+    unary_logits = torch.zeros((2, 2, 3), dtype=torch.float32)
+    hidden_states = torch.ones((2, 2, 4), dtype=torch.float32)
+
+    scores = speculator._score_candidates(candidate_ids, unary_logits, hidden_states)
+
+    assert isinstance(scores, _FactorizedDFlash2Scores)
+    assert scores.unary_logits is unary_logits
+    assert scores.hidden is hidden_states
+    assert scores.anchor_token_ids.tolist() == [0, 3]
 
 
 def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(monkeypatch, tmp_path):

@@ -11,7 +11,12 @@ from vllm.v1.worker.gpu.sample.gumbel import _log1p_neg_stable
 from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as dflash2_speculator
 
 import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa: F401
+from vllm_ascend.models.qwen3_dflash2 import _score_edges
 from vllm_ascend.worker.v2.sample.gumbel import _gumbel_sample
+from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
+    AscendDFlash2CandidateSampler,
+    _FactorizedDFlash2Scores,
+)
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
 
@@ -268,3 +273,110 @@ def test_probabilistic_candidate_walk_caches_realized_conditional_distribution(t
         observed = torch.bincount(returned, minlength=4).float() / returned.numel()
         tolerance = 5.0 * (0.25 / returned.numel()) ** 0.5
         torch.testing.assert_close(observed, target.cpu(), atol=tolerance, rtol=0.0)
+
+
+@pytest.mark.parametrize("probabilistic", [False, True])
+def test_factorized_selector_walk_matches_dense_reference(probabilistic):
+    """Keep the selected path and cached conditional scores equal to dense scoring."""
+    num_reqs, steps, top_k, vocab_size = 512, 2, 3, 7
+    device = torch.device("npu")
+    candidate_ids = (
+        torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.int64).expand(num_reqs, -1, -1).contiguous().to(device)
+    )
+    unary_logits = (
+        torch.tensor([[0.25, -0.5, 0.75], [0.0, 0.5, -0.25]]).expand(num_reqs, -1, -1).contiguous().to(device)
+    )
+    hidden = (
+        torch.tensor([[1.0, 2.0, -1.0, 0.0], [2.0, -1.0, 1.0, 0.0]]).expand(num_reqs, -1, -1).contiguous().to(device)
+    )
+    predecessor_table = torch.tensor(
+        [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0, 0.0],
+        ],
+        device=device,
+    )
+    successor_table = torch.tensor(
+        [
+            [0.0, 1.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0, 1.0],
+        ],
+        device=device,
+    )
+    anchor_token_ids = torch.full((num_reqs,), 6, dtype=torch.int64, device=device)
+    dense_scores = _score_edges(
+        predecessor_table,
+        successor_table,
+        candidate_ids,
+        unary_logits,
+        hidden,
+        anchor_token_ids,
+        top_k,
+    )
+    factorized_scores = _FactorizedDFlash2Scores(
+        unary_logits,
+        hidden,
+        predecessor_table,
+        successor_table,
+        anchor_token_ids,
+    )
+
+    dense_sampler = dflash2_speculator.CandidateSampler(num_reqs, steps, top_k, device)
+    factorized_sampler = AscendDFlash2CandidateSampler(num_reqs, steps, top_k, device)
+    if probabilistic:
+        dense_cache, dense_cache_values = _make_draft_logits(num_reqs, steps, vocab_size, device)
+        factorized_cache, factorized_cache_values = _make_draft_logits(num_reqs, steps, vocab_size, device)
+        temperature = torch.full((num_reqs,), 0.8, device=device)
+    else:
+        dense_cache = factorized_cache = None
+        dense_cache_values = factorized_cache_values = None
+        # A non-zero request temperature must not change greedy draft selection.
+        temperature = torch.full((num_reqs,), 0.8, device=device)
+
+    sample_pos = torch.full((num_reqs * steps,), 10, dtype=torch.int32, device=device)
+    idx_mapping = torch.arange(num_reqs, dtype=torch.int32, device=device).repeat_interleave(steps)
+    seeds = torch.arange(num_reqs, dtype=torch.int64, device=device)
+    dense_tokens = torch.empty((num_reqs, steps), dtype=torch.int64, device=device)
+    factorized_tokens = torch.empty_like(dense_tokens)
+
+    dense_sampler.sample(
+        candidate_ids,
+        dense_scores,
+        num_reqs,
+        sample_pos,
+        idx_mapping,
+        temperature,
+        seeds,
+        dense_tokens,
+        dense_cache,
+        use_fp64=False,
+    )
+    factorized_sampler.sample(
+        candidate_ids,
+        factorized_scores,
+        num_reqs,
+        sample_pos,
+        idx_mapping,
+        temperature,
+        seeds,
+        factorized_tokens,
+        factorized_cache,
+        use_fp64=False,
+    )
+
+    torch.testing.assert_close(factorized_tokens, dense_tokens, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(factorized_sampler.scores, dense_sampler.scores, rtol=0.0, atol=0.0)
+    if probabilistic:
+        assert dense_cache_values is not None
+        assert factorized_cache_values is not None
+        torch.testing.assert_close(factorized_cache_values, dense_cache_values, rtol=0.0, atol=0.0)
