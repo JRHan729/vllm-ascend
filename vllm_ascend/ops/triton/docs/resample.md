@@ -4,7 +4,7 @@
 
 - **Function**: resamples the first rejected token, or the bonus token when all draft tokens are accepted, during Model Runner V2 speculative decoding on Ascend NPU.
 - **Python entry point**: `resample` in `vllm_ascend/ops/triton/spec_decode/resample.py`.
-- **Implementation**: two Triton kernels. `_resample_kernel` scans the vocabulary and produces one block statistic per request/vocabulary block. `_categorical_finalize_kernel` uses one request-level random threshold to select the final categorical token.
+- **Implementation**: a block-statistics kernel and `_categorical_finalize_kernel`. The first kernel scans target logits or reuses rejection-time statistics for one-hot drafts. The finalize kernel uses one request-level threshold to select the token.
 - **Integration**: the surrounding rejection kernel still owns draft-token verification and the greedy rejected-token argmax. `resample` updates `sampled` and `num_sampled` in place.
 
 The previous NPU implementation converted the rejected distribution to residual logits, generated one Gumbel value for every vocabulary token, reduced block-local maxima, and then used `_insert_resampled_kernel` to select the final token. This implementation samples the same categorical distributions directly from probability mass and does not materialize full-vocabulary Gumbel noise.
@@ -55,15 +55,15 @@ Individual `-inf` vocabulary entries are valid and contribute zero probability m
 
 ### Two-stage categorical flow
 
-With `_RESAMPLE_BLOCK_SIZE = 1024`:
+The fallback scan uses `_RESAMPLE_BLOCK_SIZE = 1024`. When callers supply target statistics for a one-hot draft, the operator uses `target_stats_block_size` instead.
 
 ```text
-num_blocks = ceil(vocab_size / 1024)
+num_blocks = ceil(vocab_size / block_size)
 total_tasks = num_reqs * num_blocks
 num_workers = min(vector_core_num, total_tasks)
 ```
 
-`_resample_kernel` flattens `(req_idx, block_idx)` into one task space. Tasks are split into contiguous ranges so workers differ by at most one task:
+The statistics path flattens `(req_idx, block_idx)` into one task space. Tasks are split into contiguous ranges so workers differ by at most one task:
 
 ```text
 base  = total_tasks // num_workers
@@ -71,6 +71,8 @@ extra = total_tasks % num_workers
 ```
 
 The first `extra` workers execute `base + 1` tasks and the rest execute `base` tasks. Every workspace cell has one writer, so atomics are unnecessary.
+
+For the fallback path, the first stage scans each block. For one-hot drafts with precomputed target statistics, it reads block maxima and sum-exp values instead of rescanning target logits. It reads the rejected draft logit only in its block.
 
 For residual rows the first stage stores the sum of token masses in each block. For bonus rows it stores:
 
@@ -93,7 +95,7 @@ and uses the same global threshold for both hierarchy levels:
 
 1. select the first block whose cumulative mass crosses `threshold`;
 2. subtract the mass before that block;
-3. rebuild only the selected 1024-token block;
+3. rebuild only the selected `block_size`-token block;
 4. select the first token whose cumulative mass crosses the remaining threshold.
 
 No second random draw is needed.
@@ -117,6 +119,13 @@ def resample(
     seed: torch.Tensor,
     pos: torch.Tensor,
     has_draft_logits: bool | None = None,
+    cumulative_log_p: torch.Tensor | None = None,
+    use_block_verification: bool = False,
+    draft_temperature: torch.Tensor | None = None,
+    target_local_argmax: torch.Tensor | None = None,
+    target_local_max: torch.Tensor | None = None,
+    target_local_sumexp: torch.Tensor | None = None,
+    target_stats_block_size: int = 8192,
 ) -> None:
 ```
 
@@ -130,11 +139,18 @@ def resample(
 | `draft_rejected_logsumexp` | Input | `[num_reqs]` | fp32 LSE for each rejected draft row. |
 | `cu_num_logits` | Input | `[num_reqs + 1]` | int32 prefix sum of logit rows. Request lengths may be ragged. |
 | `expanded_idx_mapping` | Input | `[num_logits]` | int32 mapping from global logit row to request-state row. |
-| `draft_sampled` | Input | `[num_logits]` | int32 shifted draft-token stream. One-hot rejection reads `draft_sampled[row + 1]`. |
+| `draft_sampled` | Input | `[num_logits]` | int64 shifted draft-token stream. One-hot rejection reads `draft_sampled[row + 1]`. |
 | `temperature` | Input | `[max_num_reqs]` | fp32. Zero is the greedy sentinel; non-zero selects random sampling. |
 | `seed` | Input | `[max_num_reqs]` | int64 request-state seed. |
 | `pos` | Input | `[num_logits]` | int64 logical position; currently cast to int32 by the NPU random path. |
 | `has_draft_logits` | Attribute | scalar | If `None`, inferred from `draft_logits is not None`. Pass `False` when an upper layer replaced `None` with a dummy tensor. |
+| `cumulative_log_p` | Input | `[num_logits]` or `None` | Prefix log-probabilities used by block verification. |
+| `use_block_verification` | Attribute | scalar | Enables block verification when `True`. |
+| `draft_temperature` | Input | `[max_num_reqs]` or `None` | Draft temperatures; `None` uses `temperature`. |
+| `target_local_argmax` | Input | `[num_logits, target_stats_blocks]` or `None` | int64 global target-token argmax for each target statistics block. |
+| `target_local_max` | Input | Same shape as `target_local_argmax`, or `None` | fp32 target-logit maximum for each statistics block. |
+| `target_local_sumexp` | Input | Same shape as `target_local_argmax`, or `None` | fp32 sum-exp for each statistics block. |
+| `target_stats_block_size` | Attribute | scalar | Power-of-two vocabulary width used to produce target statistics; defaults to `8192`. |
 
 `temperature` is used here to distinguish greedy and random rows. The surrounding rejection path owns the logits/LSE preprocessing contract.
 
@@ -160,6 +176,8 @@ Workspace dtype is independent of the input logits dtype. Target/draft logits ar
   ```
   Earlier dimensions may use non-default strides because their strides are passed explicitly.
 - `draft_logits=None` selects one-hot draft semantics. If an upper layer already replaced `None` with a dummy tensor, it must pass the original semantic flag through `has_draft_logits=False`.
+- Precomputed target statistics must be supplied together, match `target_logits`, and use contiguous vocabulary-block dimensions.
+- `target_stats_block_size` must be a power of two and must match the block width used to produce the supplied statistics. These statistics only support one-hot draft semantics.
 - `has_draft_logits=True` with `draft_logits=None` is invalid.
 - `num_reqs == 0` is supported as a no-op.
 - `vocab_size == 0` is rejected.
@@ -178,6 +196,7 @@ Workspace dtype is independent of the input logits dtype. Target/draft logits ar
 ## Origin and Differences
 
 - **Origin**: replaces the previous NPU MRV2 `_resample_kernel` / `_npu_gumbel_block_argmax` / upstream `_insert_resampled_kernel` path in `vllm_ascend/worker/v2/spec_decode/rejection_sampler_utils.py`.
+- **One-hot target-stat path**: reuses block statistics from rejection verification instead of scanning the target vocabulary again during resampling.
 - **Previous random algorithm**:
   ```text
   residual logits
@@ -245,6 +264,7 @@ Covered behavior:
 | Full-draft residual | exact positive residual and normalized `(p-q)+` statistical distribution |
 | Bonus | random softmax distribution and greedy global argmax |
 | One-hot draft | rejected token exclusion, renormalized distribution, and `None`/dummy compatibility |
+| One-hot statistics reuse | target marginals and greedy bonus using rejection-time target statistics |
 | Greedy rejection | verification result is preserved and `num_sampled` advances |
 | Logits dtype | fp16, bf16, fp32 for bonus and full-draft residual |
 | Ragged requests | different request lengths and rejected steps |

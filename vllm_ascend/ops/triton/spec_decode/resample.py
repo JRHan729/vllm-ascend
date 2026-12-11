@@ -147,6 +147,91 @@ def _resample_kernel(
                 tl.store(local_mass_ptr + req_idx * local_mass_stride + block_idx, tl.sum(token_mass, axis=0))
 
 
+@triton.jit
+def _resample_one_hot_from_target_stats_kernel(
+    local_argmax_ptr,
+    local_argmax_stride,
+    local_max_ptr,
+    local_max_stride,
+    local_mass_ptr,
+    local_mass_stride,
+    target_logits_ptr,
+    target_logits_stride,
+    target_rejected_logsumexp_ptr,
+    target_local_argmax_ptr,
+    target_local_argmax_stride,
+    target_local_max_ptr,
+    target_local_max_stride,
+    target_local_sumexp_ptr,
+    target_local_sumexp_stride,
+    rejected_step_ptr,
+    cu_num_logits_ptr,
+    expanded_idx_mapping_ptr,
+    draft_sampled_ptr,
+    temp_ptr,
+    num_reqs,
+    num_blocks,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Build one-hot residual and bonus block masses from target statistics."""
+    worker_id = tl.program_id(0)
+    num_workers = tl.num_programs(0)
+    total_tasks = num_reqs * num_blocks
+    tasks_per_worker = total_tasks // num_workers
+    extra_tasks = total_tasks % num_workers
+    task_start = worker_id * tasks_per_worker + tl.minimum(worker_id, extra_tasks)
+    task_count = tasks_per_worker + (worker_id < extra_tasks)
+
+    for task_idx in tl.range(task_start, task_start + task_count):
+        req_idx = task_idx // num_blocks
+        block_idx = task_idx - req_idx * num_blocks
+        resample_idx = tl.load(rejected_step_ptr + req_idx)
+        start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+        end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
+        resample_token_idx = start_idx + resample_idx
+        req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx).to(tl.int64)
+        temperature = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+        is_bonus = resample_token_idx == end_idx - 1
+        needs_resample = (temperature != 0.0) | is_bonus
+
+        if needs_resample:
+            rejected_draft_token = tl.load(
+                draft_sampled_ptr + resample_token_idx + 1,
+                mask=not is_bonus,
+                other=0,
+            )
+            is_valid_rejected_draft = rejected_draft_token >= 0
+            stats_offset = resample_token_idx * target_local_max_stride + block_idx
+            block_max = tl.load(target_local_max_ptr + stats_offset).to(tl.float32)
+            block_sumexp = tl.load(
+                target_local_sumexp_ptr + resample_token_idx * target_local_sumexp_stride + block_idx,
+                mask=temperature != 0.0,
+                other=0.0,
+            ).to(tl.float32)
+
+            if is_bonus or not is_valid_rejected_draft:
+                block_argmax = tl.load(
+                    target_local_argmax_ptr + resample_token_idx * target_local_argmax_stride + block_idx
+                )
+                tl.store(local_argmax_ptr + req_idx * local_argmax_stride + block_idx, block_argmax)
+                tl.store(local_max_ptr + req_idx * local_max_stride + block_idx, block_max)
+                tl.store(local_mass_ptr + req_idx * local_mass_stride + block_idx, block_sumexp)
+            else:
+                target_lse = tl.load(target_rejected_logsumexp_ptr + req_idx).to(tl.float32)
+                block_mass = tl.exp(block_max - target_lse) * block_sumexp
+                draft_token_in_block = (rejected_draft_token >= block_idx * BLOCK_SIZE) & (
+                    rejected_draft_token < (block_idx + 1) * BLOCK_SIZE
+                )
+                draft_logit = tl.load(
+                    target_logits_ptr + resample_token_idx * target_logits_stride + rejected_draft_token,
+                    mask=draft_token_in_block,
+                    other=float("-inf"),
+                ).to(tl.float32)
+                draft_mass = tl.exp(draft_logit - target_lse)
+                block_mass = tl.maximum(block_mass - tl.where(draft_token_in_block, draft_mass, 0.0), 0.0)
+                tl.store(local_mass_ptr + req_idx * local_mass_stride + block_idx, block_mass)
+
+
 @triton.jit(
     do_not_specialize_on_alignment=[
         "num_sampled_ptr",
@@ -371,27 +456,18 @@ def resample(
     cumulative_log_p: torch.Tensor | None = None,
     use_block_verification: bool = False,
     draft_temperature: torch.Tensor | None = None,
+    target_local_argmax: torch.Tensor | None = None,
+    target_local_max: torch.Tensor | None = None,
+    target_local_sumexp: torch.Tensor | None = None,
+    target_stats_block_size: int = 8192,
 ) -> None:
-    """Resample the first rejected token or the bonus token in place.
+    """Sample the first rejected or bonus token and update the output buffers.
 
-    ``sampled`` and ``num_sampled`` use the same names and ownership as the
-    surrounding ``rejection_sample`` path. Random rejection/bonus tokens are
-    written to ``sampled[req_idx, num_sampled[req_idx]]`` and ``num_sampled`` is
-    advanced by one. Greedy non-bonus rows preserve the target argmax already
-    written by the verification kernel and only advance ``num_sampled``.
+    Target block statistics can replace the resampling vocabulary scan for
+    one-hot drafts.
 
-    ``draft_logits`` contains raw cached logits; draft logsumexp statistics
-    must include temperature scaling, as in the verification path.
-
-    ``target_logits`` and full ``draft_logits`` support fp16, bf16, and fp32;
-    probability-mass arithmetic is fp32. Their vocabulary dimension must be
-    contiguous. ``draft_logits=None`` selects the one-hot draft path. Callers
-    that already replaced ``None`` with a dummy tensor can pass
-    ``has_draft_logits=False`` explicitly to preserve the same semantics.
-
-    Block verification scales full-draft residuals by the accepted prefix's
-    joint ratio from ``cumulative_log_p``. For one-hot drafts that factor
-    cancels under normalization, as in upstream.
+    Raises:
+        ValueError: If the input layouts or target-statistics contract is invalid.
     """
     if draft_temperature is None:
         draft_temperature = temperature
@@ -424,42 +500,118 @@ def resample(
     elif draft_logits is None:
         draft_logits = target_logits.new_empty(1, 1, 1)
 
-    num_blocks = triton.cdiv(vocab_size, _RESAMPLE_BLOCK_SIZE)
+    target_stats_args = (target_local_argmax, target_local_max, target_local_sumexp)
+    has_target_stats = any(tensor is not None for tensor in target_stats_args)
+    if has_target_stats:
+        if any(tensor is None for tensor in target_stats_args):
+            raise ValueError("all target local statistics must be provided together")
+        if has_draft_logits:
+            raise ValueError("precomputed target statistics are supported only for one-hot drafts")
+        assert target_local_argmax is not None
+        assert target_local_max is not None
+        assert target_local_sumexp is not None
+        if (
+            target_local_argmax.ndim != 2
+            or target_local_max.shape != target_local_argmax.shape
+            or target_local_sumexp.shape != target_local_argmax.shape
+            or target_local_argmax.shape[0] != target_logits.shape[0]
+        ):
+            raise ValueError("target local statistics must share [num_logits, vocab_blocks] shape")
+        if target_local_argmax.stride(1) != 1 or target_local_max.stride(1) != 1 or target_local_sumexp.stride(1) != 1:
+            raise ValueError("target local statistics must have contiguous vocab-block dimensions")
+        if (
+            target_local_argmax.device != target_logits.device
+            or target_local_max.device != target_logits.device
+            or target_local_sumexp.device != target_logits.device
+        ):
+            raise ValueError("target local statistics must share target_logits device")
+        if (
+            target_local_argmax.dtype != torch.int64
+            or target_local_max.dtype != torch.float32
+            or target_local_sumexp.dtype != torch.float32
+        ):
+            raise ValueError("target local statistics must use int64 argmax and fp32 values")
+        if target_stats_block_size <= 0 or target_stats_block_size & (target_stats_block_size - 1):
+            raise ValueError("target_stats_block_size must be a positive power of two")
+        if triton.cdiv(vocab_size, target_stats_block_size) != target_local_argmax.shape[1]:
+            raise ValueError("target local statistics block count does not match vocab_size")
+        target_local_argmax_stride = target_local_argmax.stride(0)
+        target_local_max_stride = target_local_max.stride(0)
+        target_local_sumexp_stride = target_local_sumexp.stride(0)
+        block_size = target_stats_block_size
+    else:
+        target_local_argmax = target_logits.new_empty((1, 1), dtype=torch.int64)
+        target_local_max = target_logits.new_empty((1, 1), dtype=torch.float32)
+        target_local_sumexp = target_logits.new_empty((1, 1), dtype=torch.float32)
+        target_local_argmax_stride = 0
+        target_local_max_stride = 0
+        target_local_sumexp_stride = 0
+        block_size = _RESAMPLE_BLOCK_SIZE
+
+    num_blocks = triton.cdiv(vocab_size, block_size)
     local_argmax = torch.empty((num_reqs, num_blocks), dtype=torch.int64, device=target_logits.device)
     local_max = torch.empty((num_reqs, num_blocks), dtype=torch.float32, device=target_logits.device)
     local_mass = torch.empty((num_reqs, num_blocks), dtype=torch.float32, device=target_logits.device)
     num_workers = min(_get_vectorcore_num(), num_reqs * num_blocks)
 
-    _resample_kernel[(num_workers,)](
-        local_argmax,
-        local_argmax.stride(0),
-        local_max,
-        local_max.stride(0),
-        local_mass,
-        local_mass.stride(0),
-        target_logits,
-        target_logits.stride(0),
-        target_rejected_logsumexp,
-        draft_logits,
-        draft_logits.stride(0),
-        draft_logits.stride(1),
-        draft_rejected_logsumexp,
-        num_sampled,
-        cu_num_logits,
-        expanded_idx_mapping,
-        draft_sampled,
-        temperature,
-        draft_temperature,
-        cumulative_log_p,
-        num_reqs,
-        num_blocks,
-        vocab_size,
-        draft_vocab_size,
-        BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
-        HAS_DRAFT_LOGITS=has_draft_logits,
-        USE_BLOCK_VERIFICATION=use_block_verification,
-        has_auto_blockify_blacklist_op=True,
-    )
+    if has_target_stats:
+        _resample_one_hot_from_target_stats_kernel[(num_workers,)](
+            local_argmax,
+            local_argmax.stride(0),
+            local_max,
+            local_max.stride(0),
+            local_mass,
+            local_mass.stride(0),
+            target_logits,
+            target_logits.stride(0),
+            target_rejected_logsumexp,
+            target_local_argmax,
+            target_local_argmax_stride,
+            target_local_max,
+            target_local_max_stride,
+            target_local_sumexp,
+            target_local_sumexp_stride,
+            num_sampled,
+            cu_num_logits,
+            expanded_idx_mapping,
+            draft_sampled,
+            temperature,
+            num_reqs,
+            num_blocks,
+            BLOCK_SIZE=block_size,
+            num_warps=1,
+        )
+    else:
+        _resample_kernel[(num_workers,)](
+            local_argmax,
+            local_argmax.stride(0),
+            local_max,
+            local_max.stride(0),
+            local_mass,
+            local_mass.stride(0),
+            target_logits,
+            target_logits.stride(0),
+            target_rejected_logsumexp,
+            draft_logits,
+            draft_logits.stride(0),
+            draft_logits.stride(1),
+            draft_rejected_logsumexp,
+            num_sampled,
+            cu_num_logits,
+            expanded_idx_mapping,
+            draft_sampled,
+            temperature,
+            draft_temperature,
+            cumulative_log_p,
+            num_reqs,
+            num_blocks,
+            vocab_size,
+            draft_vocab_size,
+            BLOCK_SIZE=block_size,
+            HAS_DRAFT_LOGITS=has_draft_logits,
+            USE_BLOCK_VERIFICATION=use_block_verification,
+            has_auto_blockify_blacklist_op=True,
+        )
 
     _categorical_finalize_kernel[(num_reqs,)](
         sampled,
@@ -490,9 +642,10 @@ def resample(
         vocab_size,
         draft_vocab_size,
         num_blocks,
-        BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
+        BLOCK_SIZE=block_size,
         PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
         HAS_DRAFT_LOGITS=has_draft_logits,
         RESAMPLE_NOISE_SALT=1 << 29,
         USE_BLOCK_VERIFICATION=use_block_verification,
+        has_auto_blockify_blacklist_op=True,
     )

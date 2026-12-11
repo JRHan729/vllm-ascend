@@ -268,3 +268,38 @@ def test_probabilistic_candidate_walk_caches_realized_conditional_distribution(t
         observed = torch.bincount(returned, minlength=4).float() / returned.numel()
         tolerance = 5.0 * (0.25 / returned.numel()) ** 0.5
         torch.testing.assert_close(observed, target.cpu(), atol=tolerance, rtol=0.0)
+
+
+@pytest.mark.parametrize(("temperature", "draft_token"), [(0.8, 0), (0.0, 3)])
+def test_one_hot_draft_reuses_target_block_stats_for_resampling(temperature, draft_token):
+    """Keep target marginals when resampling reuses verification block statistics."""
+    num_reqs, query_len = 8192, 2
+    device = torch.device("npu")
+    target = torch.tensor([0.2, 0.3, 0.1, 0.4], device=device)
+    proposals = torch.full((num_reqs,), draft_token, dtype=torch.int64, device=device)
+    draft_sampled = torch.stack((torch.zeros_like(proposals), proposals), dim=1).flatten()
+
+    sampled, num_sampled = rejection_sample(
+        target_logits=target.log().expand(num_reqs * query_len, -1).contiguous(),
+        draft_logits_cache=None,
+        draft_sampled=draft_sampled,
+        cu_num_logits=torch.arange(num_reqs + 1, dtype=torch.int32, device=device) * query_len,
+        pos=torch.tensor([9, 10], dtype=torch.int32, device=device).repeat(num_reqs),
+        idx_mapping=torch.arange(num_reqs, dtype=torch.int32, device=device),
+        expanded_idx_mapping=torch.arange(num_reqs, dtype=torch.int32, device=device).repeat_interleave(query_len),
+        expanded_local_pos=torch.arange(query_len, dtype=torch.int32, device=device).repeat(num_reqs),
+        temperature=torch.full((num_reqs,), temperature, device=device),
+        seed=torch.arange(num_reqs, dtype=torch.int64, device=device),
+        num_speculative_steps=1,
+        use_entropy_verify=False,
+    )
+
+    if temperature == 0.0:
+        assert (num_sampled == 2).all()
+        assert (sampled[:, 0] == 3).all()
+        assert (sampled[:, 1] == 3).all()
+        return
+
+    assert ((num_sampled >= 1) & (num_sampled <= query_len)).all()
+    observed = torch.bincount(sampled[:, 0].cpu(), minlength=4).float() / num_reqs
+    torch.testing.assert_close(observed, target.cpu(), atol=0.025, rtol=0.0)

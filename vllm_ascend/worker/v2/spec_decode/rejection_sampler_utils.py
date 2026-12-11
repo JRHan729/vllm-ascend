@@ -635,5 +635,9 @@ def rejection_sample(
         draft_temperature=draft_temperature,
         cumulative_log_p=cumulative_log_p,
         use_block_verification=use_block_verification,
+        target_local_argmax=target_local_argmax if not has_draft_logits else None,
+        target_local_max=target_local_max if not has_draft_logits else None,
+        target_local_sumexp=target_local_sumexp if not has_draft_logits else None,
+        target_stats_block_size=VOCAB_BLOCK_SIZE,
     )
     return sampled, num_sampled
