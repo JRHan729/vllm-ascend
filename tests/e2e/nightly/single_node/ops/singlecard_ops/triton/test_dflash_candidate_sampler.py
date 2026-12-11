@@ -284,7 +284,12 @@ def test_probabilistic_candidate_walk_caches_realized_conditional_distribution(t
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
     ("num_reqs", "block_size", "num_groups", "group_size", "taps"),
-    [(3, 5, 4, 3, 4), (16, 8, 64, 16, 3), (2, 2, 1, 2, 4)],
+    [
+        (1, 8, 64, 16, 3),
+        (3, 5, 4, 3, 4),
+        (16, 8, 64, 16, 3),
+        (2, 2, 1, 2, 4),
+    ],
 )
 def test_grouped_conv_npu_matches_fp32_reference(
     monkeypatch, dtype, num_reqs, block_size, num_groups, group_size, taps
