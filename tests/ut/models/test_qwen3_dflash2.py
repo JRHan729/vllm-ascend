@@ -10,15 +10,18 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 upstream_dflash = pytest.importorskip("vllm.model_executor.models.qwen3_dflash")
 
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.kimi_k3.amd import linear as upstream_kimi
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
 from vllm_ascend.models import qwen3_dflash2 as dflash2
 from vllm_ascend.models.kimi_k3 import kimi_k3
 from vllm_ascend.ops import mla
+from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 
 
 def test_grouped_conv_keeps_nonfinite_taps_inside_each_request():
@@ -181,3 +184,58 @@ def test_mla_profiles_context_without_cache(mla_context_model):
         model.precompute_and_store_context_kv(states, torch.arange(4))
     project.assert_called_once()
     torch.testing.assert_close(project.call_args.args[0], model.hidden_norm(states))
+
+
+class CpuUnquantizedLinearMethod(UnquantizedLinearMethod):
+    def __init__(self) -> None:
+        pass
+
+    def apply(self, layer: Any, hidden_states: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        return F.linear(hidden_states, layer.weight, bias)
+
+
+class CpuUnquantizedEmbeddingMethod(dflash2.UnquantizedEmbeddingMethod):
+    def __init__(self) -> None:
+        pass
+
+    def apply(self, layer: Any, hidden_states: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        return F.linear(hidden_states, layer.weight, bias)
+
+
+@pytest.mark.parametrize(
+    "method_cls",
+    [CpuUnquantizedEmbeddingMethod, CpuUnquantizedLinearMethod],
+    ids=["embedding-method", "linear-method"],
+)
+def test_compute_candidates_accepts_unquantized_lm_head_methods(method_cls):
+    method = method_cls()
+
+    hidden_states = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+    weight = torch.tensor([[1.0, 0.0], [0.0, 2.0], [3.0, 1.0]])
+    lm_head = SimpleNamespace(
+        quant_method=method,
+        weight=weight,
+        parallel_mode=VocabParallelMode.REPLICATED,
+        shard_indices=SimpleNamespace(num_org_vocab_padding=0, org_vocab_start_index=0),
+    )
+    model = SimpleNamespace(candidate_selector=SimpleNamespace(top_k=2))
+    speculator = SimpleNamespace(
+        lm_head=lm_head,
+        model=model,
+        lmhead_tp_candidate_capacity=hidden_states.shape[0],
+        output_multiplier=1.0,
+        final_logit_softcapping=None,
+    )
+
+    candidate_ids, candidate_scores = dflash2.DFlash2Qwen3ForCausalLM.compute_candidates(speculator, hidden_states)
+
+    expected_scores, expected_ids = torch.topk(F.linear(hidden_states, weight), 2, dim=-1)
+    assert torch.equal(candidate_ids, expected_ids)
+    torch.testing.assert_close(candidate_scores, expected_scores)
+
+
+def test_compute_candidates_rejects_quantized_lm_head():
+    speculator = SimpleNamespace(lm_head=SimpleNamespace(quant_method=object()))
+
+    with pytest.raises(ValueError, match="got object"):
+        dflash2.DFlash2Qwen3ForCausalLM.compute_candidates(speculator, torch.empty(0, 1))

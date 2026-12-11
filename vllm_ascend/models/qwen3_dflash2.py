@@ -9,7 +9,10 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -482,8 +485,12 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         align_draft_weights(self, self.model.fc, vllm_config)
 
     def compute_candidates(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if not isinstance(self.lm_head.quant_method, UnquantizedEmbeddingMethod):
-            raise ValueError("DFlash2 requires an unquantized target LM head for candidate TopK.")
+        if not isinstance(
+            self.lm_head.quant_method,
+            (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
+        ):
+            method_name = type(self.lm_head.quant_method).__name__
+            raise ValueError(f"DFlash2 requires an unquantized target LM head for candidate TopK, got {method_name}.")
 
         selector = self.model.candidate_selector
         num_rows = hidden_states.shape[0]

@@ -1,0 +1,4 @@
+pr: 11
+entries:
+  - category: bugfix
+    text: Fixed DFlash2 startup failures when a quantized target uses an unquantized linear LM head for candidate selection.
