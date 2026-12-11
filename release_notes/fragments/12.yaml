@@ -1,0 +1,4 @@
+pr: 12
+entries:
+  - category: performance
+    text: On Ascend, DFlash2 probabilistic drafting with standard rejection and entropy verification disabled stores candidate IDs and scores instead of full-vocabulary draft logits. Set `draft_sample_method=probabilistic` to use this path.
