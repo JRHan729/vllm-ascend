@@ -1,0 +1,4 @@
+pr: 14
+entries:
+  - category: performance
+    text: On Ascend, Qwen3 DFlash2 computes candidate transition scores only for the predecessor selected at each step instead of all predecessor-candidate pairs. No configuration change is needed.
