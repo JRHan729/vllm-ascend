@@ -270,17 +270,23 @@ def test_probabilistic_candidate_walk_caches_realized_conditional_distribution(t
         torch.testing.assert_close(observed, target.cpu(), atol=tolerance, rtol=0.0)
 
 
-@pytest.mark.parametrize(("temperature", "draft_token"), [(0.8, 0), (0.0, 3)])
-def test_one_hot_draft_reuses_target_block_stats_for_resampling(temperature, draft_token):
-    """Keep target marginals when resampling reuses verification block statistics."""
-    num_reqs, query_len = 8192, 2
+def test_one_hot_target_stats_preserve_multiblock_residual_and_bonus_distributions():
+    """Preserve residual and bonus marginals across a partial vocabulary tail."""
+    num_reqs, query_len, vocab_size = 1024, 2, 8197
+    temperature = 0.8
     device = torch.device("npu")
-    target = torch.tensor([0.2, 0.3, 0.1, 0.4], device=device)
-    proposals = torch.full((num_reqs,), draft_token, dtype=torch.int64, device=device)
+    support_ids = torch.tensor([0, 8191, 8192, 8196], dtype=torch.int64, device=device)
+    support_probs = torch.tensor([0.2, 0.3, 0.3, 0.2], device=device)
+    raw_target_logits = torch.full((vocab_size,), -80.0 * temperature, device=device)
+    raw_target_logits[support_ids] = support_probs.log() * temperature
+    target_logits_1d = raw_target_logits / temperature
+    target_probs = torch.softmax(target_logits_1d, dim=-1)
+    expected_support_probs = target_probs[support_ids].cpu()
+    proposals = torch.zeros(num_reqs, dtype=torch.int64, device=device)
     draft_sampled = torch.stack((torch.zeros_like(proposals), proposals), dim=1).flatten()
 
     sampled, num_sampled = rejection_sample(
-        target_logits=target.log().expand(num_reqs * query_len, -1).contiguous(),
+        target_logits=target_logits_1d.expand(num_reqs * query_len, -1).contiguous(),
         draft_logits_cache=None,
         draft_sampled=draft_sampled,
         cu_num_logits=torch.arange(num_reqs + 1, dtype=torch.int32, device=device) * query_len,
@@ -294,12 +300,55 @@ def test_one_hot_draft_reuses_target_block_stats_for_resampling(temperature, dra
         use_entropy_verify=False,
     )
 
-    if temperature == 0.0:
-        assert (num_sampled == 2).all()
-        assert (sampled[:, 0] == 3).all()
-        assert (sampled[:, 1] == 3).all()
-        return
-
+    sampled, num_sampled = sampled.cpu(), num_sampled.cpu()
     assert ((num_sampled >= 1) & (num_sampled <= query_len)).all()
-    observed = torch.bincount(sampled[:, 0].cpu(), minlength=4).float() / num_reqs
-    torch.testing.assert_close(observed, target.cpu(), atol=0.025, rtol=0.0)
+    support_ids_cpu = support_ids.cpu()
+    assert torch.isin(sampled[:, 0], support_ids_cpu).all()
+    observed = torch.bincount(sampled[:, 0], minlength=vocab_size)[support_ids_cpu].float() / num_reqs
+    torch.testing.assert_close(observed, expected_support_probs, atol=0.08, rtol=0.0)
+
+    bonus_tokens = sampled[num_sampled == query_len, query_len - 1]
+    assert bonus_tokens.numel() >= 100
+    assert torch.isin(bonus_tokens, support_ids_cpu).all()
+    bonus_observed = torch.bincount(bonus_tokens, minlength=vocab_size)[support_ids_cpu].float() / bonus_tokens.numel()
+    bonus_tolerance = 5.0 * (0.25 / bonus_tokens.numel()) ** 0.5
+    torch.testing.assert_close(bonus_observed, expected_support_probs, atol=bonus_tolerance, rtol=0.0)
+
+
+def test_one_hot_target_stats_handle_ragged_mapping_placeholder_and_greedy_mismatch():
+    """Preserve per-request semantics with shuffled state mappings and mixed outcomes."""
+    query_lengths = [2, 3, 2]
+    expanded_states = [2, 2, 0, 0, 0, 1, 1]
+    state_argmax = {2: 0, 0: 8192, 1: 8196}
+    num_logits, vocab_size = sum(query_lengths), 8197
+    device = torch.device("npu")
+    target_logits = torch.full((num_logits, vocab_size), -80.0, dtype=torch.float32, device=device)
+    for row, state in enumerate(expanded_states):
+        target_logits[row, state_argmax[state]] = 0.0
+
+    draft_sampled = torch.tensor([0, 0, 0, 8191, 8191, 0, -1], dtype=torch.int64, device=device)
+    cu_num_logits = torch.tensor([0, 2, 5, 7], dtype=torch.int32, device=device)
+    idx_mapping = torch.tensor([2, 0, 1], dtype=torch.int32, device=device)
+    expanded_idx_mapping = torch.tensor(expanded_states, dtype=torch.int32, device=device)
+    expanded_local_pos = torch.tensor([0, 1, 0, 1, 2, 0, 1], dtype=torch.int32, device=device)
+
+    sampled, num_sampled = rejection_sample(
+        target_logits=target_logits,
+        draft_logits_cache=None,
+        draft_sampled=draft_sampled,
+        cu_num_logits=cu_num_logits,
+        pos=torch.arange(num_logits, dtype=torch.int32, device=device),
+        idx_mapping=idx_mapping,
+        expanded_idx_mapping=expanded_idx_mapping,
+        expanded_local_pos=expanded_local_pos,
+        temperature=torch.tensor([0.0, 0.8, 0.8], dtype=torch.float32, device=device),
+        seed=torch.tensor([11, 12, 13], dtype=torch.int64, device=device),
+        num_speculative_steps=2,
+        use_entropy_verify=False,
+    )
+
+    sampled, num_sampled = sampled.cpu(), num_sampled.cpu()
+    assert num_sampled.tolist() == [2, 1, 1]
+    assert sampled[0, :2].tolist() == [0, 0]
+    assert sampled[1, 0].item() == 8192
+    assert sampled[2, 0].item() == 8196
