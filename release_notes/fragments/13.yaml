@@ -1,0 +1,4 @@
+pr: 13
+entries:
+  - category: performance
+    text: On Ascend, speculative decoding with one-hot drafts reuses target verification statistics during resampling instead of scanning target logits again. This requires no configuration change and includes greedy DFlash2 drafting.
