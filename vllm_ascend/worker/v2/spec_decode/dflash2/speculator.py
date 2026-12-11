@@ -15,13 +15,19 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import torch
+from vllm.config import VllmConfig
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import _DRAFT_NOISE_SALT, _log1p_neg_stable, spec_step_seed, tl_rand32
-from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import CandidateSampler, DFlash2Speculator
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ops.triton.spec_decode.dflash2_sparse_logits import cache_sparse_dflash2_logits
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
+from vllm_ascend.worker.v2.spec_decode.dflash2.sparse_logits import SparseDFlash2DraftLogitsCache
 
 
 @triton.jit
@@ -126,3 +132,55 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
     # The model's compute_candidates aligns DP rows and exchanges TopK
     # candidates directly, without going through sample_draft.
     _lmhead_tp_sample_draft_supported = True
+
+    def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
+        super().__init__(vllm_config, device)
+        if type(self) is AscendDFlash2Speculator:
+            self.candidate_sampler = AscendDFlash2CandidateSampler(
+                self.max_num_reqs,
+                self.num_speculative_steps,
+                self.top_k,
+                device,
+            )
+
+    def _init_draft_logits(self, target_model) -> None:
+        if not self._uses_sparse_draft_logits():
+            return super()._init_draft_logits(target_model)
+        self.draft_logits = SparseDFlash2DraftLogitsCache.allocate(
+            self.max_num_reqs,
+            self.num_speculative_steps,
+            self.top_k,
+            self.device,
+        )
+
+    def _uses_sparse_draft_logits(self) -> bool:
+        """Enable sparse storage only for probabilistic DFlash2 standard rejection."""
+        if (
+            type(self) is not AscendDFlash2Speculator
+            or self.speculative_config.draft_sample_method != "probabilistic"
+            or self.draft_watermarker is not None
+            or self.speculative_config.rejection_sample_method != "standard"
+        ):
+            return False
+        return not get_ascend_config().rejection_sampler_config.enable_entropy_verify
+
+
+class AscendDFlash2CandidateSampler(CandidateSampler):
+    """Cache DFlash2 conditional scores without full-vocabulary rows."""
+
+    def _cache_draft_logits(
+        self,
+        candidate_ids: torch.Tensor,
+        num_sample: int,
+        idx_mapping: torch.Tensor,
+        draft_logits: DraftLogitsCache,
+    ) -> None:
+        if not isinstance(draft_logits, SparseDFlash2DraftLogitsCache):
+            return super()._cache_draft_logits(candidate_ids, num_sample, idx_mapping, draft_logits)
+        cache_sparse_dflash2_logits(
+            candidate_ids,
+            self.scores,
+            idx_mapping,
+            draft_logits.candidate_ids,
+            draft_logits.candidate_scores,
+        )

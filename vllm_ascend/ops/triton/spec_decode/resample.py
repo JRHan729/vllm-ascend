@@ -32,6 +32,8 @@ def _get_vectorcore_num() -> int:
         "draft_sampled_ptr",
         "temp_ptr",
         "draft_temp_ptr",
+        "sparse_candidate_ids_ptr",
+        "sparse_candidate_scores_ptr",
     ],
 )
 def _resample_kernel(
@@ -47,6 +49,11 @@ def _resample_kernel(
     draft_logits_ptr,
     draft_logits_stride_0,
     draft_logits_stride_1,
+    sparse_candidate_ids_ptr,
+    sparse_candidate_scores_ptr,
+    sparse_candidate_stride_0,
+    sparse_candidate_stride_1,
+    sparse_candidate_stride_2,
     draft_rejected_logsumexp_ptr,
     rejected_step_ptr,
     cu_num_logits_ptr,
@@ -60,7 +67,10 @@ def _resample_kernel(
     vocab_size,
     draft_vocab_size,
     BLOCK_SIZE: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    TOP_K: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    HAS_SPARSE_DRAFT_LOGITS: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
 ):
     """Compute one probability-mass statistic per request/vocabulary block."""
@@ -140,6 +150,56 @@ def _resample_kernel(
                     # within a factor of 2, so no catastrophic cancellation
                     # occurs when the draft closely matches the target.
                     token_mass = tl.maximum(target_prob - draft_prob, 0.0)
+                elif HAS_SPARSE_DRAFT_LOGITS:
+                    candidate_offsets = tl.arange(0, BLOCK_K)
+                    candidate_mask = candidate_offsets < TOP_K
+                    candidate_base = (
+                        req_state_idx * sparse_candidate_stride_0
+                        + resample_idx * sparse_candidate_stride_1
+                        + candidate_offsets * sparse_candidate_stride_2
+                    )
+                    candidate_ids = tl.load(
+                        sparse_candidate_ids_ptr + candidate_base,
+                        mask=candidate_mask,
+                        other=-1,
+                    )
+                    candidate_scores = tl.load(
+                        sparse_candidate_scores_ptr + candidate_base,
+                        mask=candidate_mask,
+                        other=float("-inf"),
+                    ).to(tl.float32)
+                    candidate_scores = tl.where(candidate_scores == candidate_scores, candidate_scores, float("-inf"))
+                    draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+                    draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx).to(tl.float32)
+                    if draft_temperature == 0.0:
+                        candidate_prob = (candidate_ids == rejected_draft_token).to(tl.float32)
+                    else:
+                        candidate_prob = tl.where(
+                            draft_lse > -float("inf"),
+                            tl.exp(candidate_scores / draft_temperature - draft_lse),
+                            0.0,
+                        )
+                    candidate_in_block = (
+                        candidate_mask
+                        & (candidate_ids >= block_idx * BLOCK_SIZE)
+                        & (candidate_ids < (block_idx + 1) * BLOCK_SIZE)
+                        & (candidate_ids < vocab_size)
+                    )
+                    candidate_logits = tl.load(
+                        target_logits_ptr + resample_token_idx * target_logits_stride + candidate_ids,
+                        mask=candidate_in_block,
+                        other=float("-inf"),
+                    ).to(tl.float32)
+                    candidate_target_prob = tl.exp(candidate_logits - target_lse)
+                    correction = tl.sum(
+                        tl.where(
+                            candidate_in_block,
+                            tl.minimum(candidate_target_prob, candidate_prob),
+                            0.0,
+                        ),
+                        axis=0,
+                    )
+                    token_mass = tl.maximum(tl.sum(target_prob, axis=0) - correction, 0.0)
                 else:
                     token_mass = tl.where(vocab_offsets != rejected_draft_token, target_prob, 0.0)
 
@@ -158,6 +218,8 @@ def _resample_kernel(
         "draft_sampled_ptr",
         "temp_ptr",
         "draft_temp_ptr",
+        "sparse_candidate_ids_ptr",
+        "sparse_candidate_scores_ptr",
         "seed_ptr",
         "pos_ptr",
     ],
@@ -178,6 +240,11 @@ def _categorical_finalize_kernel(
     draft_logits_ptr,
     draft_logits_stride_0,
     draft_logits_stride_1,
+    sparse_candidate_ids_ptr,
+    sparse_candidate_scores_ptr,
+    sparse_candidate_stride_0,
+    sparse_candidate_stride_1,
+    sparse_candidate_stride_2,
     draft_rejected_logsumexp_ptr,
     rejected_step_ptr,
     cu_num_logits_ptr,
@@ -192,8 +259,10 @@ def _categorical_finalize_kernel(
     draft_vocab_size,
     num_blocks,
     BLOCK_SIZE: tl.constexpr,
+    TOP_K: tl.constexpr,
     PADDED_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    HAS_SPARSE_DRAFT_LOGITS: tl.constexpr,
     RESAMPLE_NOISE_SALT: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
 ):
@@ -326,6 +395,42 @@ def _categorical_finalize_kernel(
         ).to(tl.float32)
         draft_prob = tl.exp(draft_block_logits - draft_lse)
         residual_token_mass = tl.maximum(target_prob - draft_prob, 0.0)
+    elif HAS_SPARSE_DRAFT_LOGITS:
+        candidate_base = req_state_idx * sparse_candidate_stride_0 + resample_idx * sparse_candidate_stride_1
+        sparse_residual_mask = is_random_residual & has_total_mass
+        draft_temperature = tl.load(
+            draft_temp_ptr + req_state_idx,
+            mask=sparse_residual_mask,
+            other=1.0,
+        ).to(tl.float32)
+        draft_lse = tl.load(
+            draft_rejected_logsumexp_ptr + req_idx,
+            mask=sparse_residual_mask,
+            other=0.0,
+        ).to(tl.float32)
+        sparse_prob = tl.full((BLOCK_SIZE,), 0.0, tl.float32)
+        for candidate_idx in range(TOP_K):
+            candidate_id = tl.load(
+                sparse_candidate_ids_ptr + candidate_base + candidate_idx * sparse_candidate_stride_2,
+                mask=sparse_residual_mask,
+                other=-1,
+            )
+            candidate_score = tl.load(
+                sparse_candidate_scores_ptr + candidate_base + candidate_idx * sparse_candidate_stride_2,
+                mask=sparse_residual_mask,
+                other=float("-inf"),
+            ).to(tl.float32)
+            candidate_score = tl.where(candidate_score == candidate_score, candidate_score, float("-inf"))
+            if draft_temperature == 0.0:
+                candidate_probability = tl.where(candidate_id == rejected_draft_token, 1.0, 0.0)
+            else:
+                candidate_probability = tl.where(
+                    draft_lse > -float("inf"),
+                    tl.exp(candidate_score / draft_temperature - draft_lse),
+                    0.0,
+                )
+            sparse_prob = tl.where(token_ids == candidate_id, candidate_probability, sparse_prob)
+        residual_token_mass = tl.maximum(target_prob - sparse_prob, 0.0)
     else:
         residual_token_mass = tl.where(token_ids != rejected_draft_token, target_prob, 0.0)
 
@@ -371,32 +476,24 @@ def resample(
     cumulative_log_p: torch.Tensor | None = None,
     use_block_verification: bool = False,
     draft_temperature: torch.Tensor | None = None,
+    sparse_candidate_ids: torch.Tensor | None = None,
+    sparse_candidate_scores: torch.Tensor | None = None,
 ) -> None:
-    """Resample the first rejected token or the bonus token in place.
+    """Sample the first rejected or bonus token and update the output buffers.
 
-    ``sampled`` and ``num_sampled`` use the same names and ownership as the
-    surrounding ``rejection_sample`` path. Random rejection/bonus tokens are
-    written to ``sampled[req_idx, num_sampled[req_idx]]`` and ``num_sampled`` is
-    advanced by one. Greedy non-bonus rows preserve the target argmax already
-    written by the verification kernel and only advance ``num_sampled``.
+    Random residuals use target mass minus draft mass. Sparse DFlash2 inputs
+    define draft mass only at their candidate IDs.
 
-    ``draft_logits`` contains raw cached logits; draft logsumexp statistics
-    must include temperature scaling, as in the verification path.
-
-    ``target_logits`` and full ``draft_logits`` support fp16, bf16, and fp32;
-    probability-mass arithmetic is fp32. Their vocabulary dimension must be
-    contiguous. ``draft_logits=None`` selects the one-hot draft path. Callers
-    that already replaced ``None`` with a dummy tensor can pass
-    ``has_draft_logits=False`` explicitly to preserve the same semantics.
-
-    Block verification scales full-draft residuals by the accepted prefix's
-    joint ratio from ``cumulative_log_p``. For one-hot drafts that factor
-    cancels under normalization, as in upstream.
+    Raises:
+        ValueError: If input layouts, cache types, or block-verification options conflict.
     """
     if draft_temperature is None:
         draft_temperature = temperature
+    if draft_temperature.shape != temperature.shape:
+        raise ValueError("draft_temperature must match temperature shape")
     if use_block_verification:
-        assert cumulative_log_p is not None
+        if cumulative_log_p is None:
+            raise ValueError("cumulative_log_p is required for block verification")
     num_reqs = cu_num_logits.shape[0] - 1
     if num_reqs == 0:
         return
@@ -408,6 +505,15 @@ def resample(
     if target_logits.stride(-1) != 1:
         raise ValueError("target_logits vocabulary dimension must be contiguous")
 
+    has_sparse_draft_logits = sparse_candidate_ids is not None or sparse_candidate_scores is not None
+    if (sparse_candidate_ids is None) != (sparse_candidate_scores is None):
+        raise ValueError("sparse candidate IDs and scores must be provided together")
+    if has_sparse_draft_logits and (
+        has_draft_logits is True or (draft_logits is not None and has_draft_logits is None)
+    ):
+        raise ValueError("sparse and dense draft logits cannot be used together")
+    if has_sparse_draft_logits and use_block_verification:
+        raise ValueError("sparse DFlash2 logits do not support block verification")
     if has_draft_logits is None:
         has_draft_logits = draft_logits is not None
     if has_draft_logits:
@@ -423,6 +529,33 @@ def resample(
             assert draft_vocab_size <= vocab_size
     elif draft_logits is None:
         draft_logits = target_logits.new_empty(1, 1, 1)
+    if has_sparse_draft_logits:
+        assert sparse_candidate_ids is not None
+        assert sparse_candidate_scores is not None
+        if sparse_candidate_ids.ndim != 3 or sparse_candidate_scores.shape != sparse_candidate_ids.shape:
+            raise ValueError("sparse candidate IDs and scores must share [requests, steps, top_k] shape")
+        if sparse_candidate_ids.stride() != sparse_candidate_scores.stride():
+            raise ValueError("sparse candidate IDs and scores must use matching strides")
+        if (
+            sparse_candidate_ids.device != target_logits.device
+            or sparse_candidate_scores.device != target_logits.device
+        ):
+            raise ValueError("sparse candidate tensors must share target_logits device")
+        if sparse_candidate_ids.shape[0] < temperature.shape[0]:
+            raise ValueError("sparse candidate cache does not cover request-state slots")
+        if sparse_candidate_ids.shape[1] != sampled.shape[1] - 1:
+            raise ValueError("sparse candidate cache steps must match the sampled draft width")
+        if sparse_candidate_ids.dtype != torch.int64 or sparse_candidate_scores.dtype != torch.float32:
+            raise ValueError("sparse candidate cache must use int64 IDs and fp32 scores")
+        sparse_top_k = sparse_candidate_ids.shape[-1]
+        if sparse_top_k <= 0:
+            raise ValueError("sparse candidate top_k must be positive")
+        sparse_block_k = triton.next_power_of_2(sparse_top_k)
+    else:
+        sparse_candidate_ids = target_logits.new_empty((1, 1, 1), dtype=torch.int64)
+        sparse_candidate_scores = target_logits.new_empty((1, 1, 1), dtype=torch.float32)
+        sparse_top_k = 1
+        sparse_block_k = 1
 
     num_blocks = triton.cdiv(vocab_size, _RESAMPLE_BLOCK_SIZE)
     local_argmax = torch.empty((num_reqs, num_blocks), dtype=torch.int64, device=target_logits.device)
@@ -443,6 +576,9 @@ def resample(
         draft_logits,
         draft_logits.stride(0),
         draft_logits.stride(1),
+        sparse_candidate_ids,
+        sparse_candidate_scores,
+        *sparse_candidate_ids.stride(),
         draft_rejected_logsumexp,
         num_sampled,
         cu_num_logits,
@@ -456,7 +592,10 @@ def resample(
         vocab_size,
         draft_vocab_size,
         BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
+        BLOCK_K=sparse_block_k,
+        TOP_K=sparse_top_k,
         HAS_DRAFT_LOGITS=has_draft_logits,
+        HAS_SPARSE_DRAFT_LOGITS=has_sparse_draft_logits,
         USE_BLOCK_VERIFICATION=use_block_verification,
         has_auto_blockify_blacklist_op=True,
     )
@@ -477,6 +616,9 @@ def resample(
         draft_logits,
         draft_logits.stride(0),
         draft_logits.stride(1),
+        sparse_candidate_ids,
+        sparse_candidate_scores,
+        *sparse_candidate_ids.stride(),
         draft_rejected_logsumexp,
         num_sampled,
         cu_num_logits,
@@ -491,8 +633,10 @@ def resample(
         draft_vocab_size,
         num_blocks,
         BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
+        TOP_K=sparse_top_k,
         PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
         HAS_DRAFT_LOGITS=has_draft_logits,
+        HAS_SPARSE_DRAFT_LOGITS=has_sparse_draft_logits,
         RESAMPLE_NOISE_SALT=1 << 29,
         USE_BLOCK_VERIFICATION=use_block_verification,
     )

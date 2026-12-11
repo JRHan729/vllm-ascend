@@ -33,7 +33,17 @@ The operator supports:
    q_i = \exp(\ell^d_i-\operatorname{LSE}_d).
    \]
 
-2. **Random one-hot residual**
+2. **Random sparse DFlash2 residual**
+   \[
+   m_i =
+   \begin{cases}
+   \max(p_i-q_i,0), & i \in C,\\
+   p_i, & i \notin C,
+   \end{cases}
+   \]
+   where `C` is the candidate set and `q` has no mass outside that set.
+
+3. **Random one-hot residual**
    \[
    m_i =
    \begin{cases}
@@ -42,14 +52,14 @@ The operator supports:
    \end{cases}
    \]
 
-3. **Random bonus**
+4. **Random bonus**
    \[
    P(i) = \operatorname{softmax}(\ell^t)_i.
    \]
 
-4. **Greedy bonus**: selects the global target argmax.
+5. **Greedy bonus**: selects the global target argmax.
 
-5. **Greedy non-bonus rejection**: does not overwrite the target argmax already written by the verification kernel; it only advances `num_sampled`.
+6. **Greedy non-bonus rejection**: does not overwrite the target argmax already written by the verification kernel; it only advances `num_sampled`.
 
 Individual `-inf` vocabulary entries are valid and contribute zero probability mass.
 
@@ -117,6 +127,11 @@ def resample(
     seed: torch.Tensor,
     pos: torch.Tensor,
     has_draft_logits: bool | None = None,
+    cumulative_log_p: torch.Tensor | None = None,
+    use_block_verification: bool = False,
+    draft_temperature: torch.Tensor | None = None,
+    sparse_candidate_ids: torch.Tensor | None = None,
+    sparse_candidate_scores: torch.Tensor | None = None,
 ) -> None:
 ```
 
@@ -130,11 +145,16 @@ def resample(
 | `draft_rejected_logsumexp` | Input | `[num_reqs]` | fp32 LSE for each rejected draft row. |
 | `cu_num_logits` | Input | `[num_reqs + 1]` | int32 prefix sum of logit rows. Request lengths may be ragged. |
 | `expanded_idx_mapping` | Input | `[num_logits]` | int32 mapping from global logit row to request-state row. |
-| `draft_sampled` | Input | `[num_logits]` | int32 shifted draft-token stream. One-hot rejection reads `draft_sampled[row + 1]`. |
+| `draft_sampled` | Input | `[num_logits]` | int64 shifted draft-token stream. One-hot rejection reads `draft_sampled[row + 1]`. |
 | `temperature` | Input | `[max_num_reqs]` | fp32. Zero is the greedy sentinel; non-zero selects random sampling. |
 | `seed` | Input | `[max_num_reqs]` | int64 request-state seed. |
 | `pos` | Input | `[num_logits]` | int64 logical position; currently cast to int32 by the NPU random path. |
 | `has_draft_logits` | Attribute | scalar | If `None`, inferred from `draft_logits is not None`. Pass `False` when an upper layer replaced `None` with a dummy tensor. |
+| `cumulative_log_p` | Input | `[num_logits]` or `None` | Prefix log-probabilities used by block verification. |
+| `use_block_verification` | Attribute | scalar | Enables block verification when `True`; sparse candidates are not supported. |
+| `draft_temperature` | Input | `[max_num_reqs]` or `None` | Draft temperatures; `None` uses `temperature`. |
+| `sparse_candidate_ids` | Input | `[max_num_reqs, num_speculative_steps, top_k]` or `None` | int64 global vocabulary IDs for a DFlash2 candidate set. |
+| `sparse_candidate_scores` | Input | Same shape as `sparse_candidate_ids`, or `None` | fp32 pre-temperature candidate scores. Supply both sparse tensors together. |
 
 `temperature` is used here to distinguish greedy and random rows. The surrounding rejection path owns the logits/LSE preprocessing contract.
 
@@ -160,6 +180,9 @@ Workspace dtype is independent of the input logits dtype. Target/draft logits ar
   ```
   Earlier dimensions may use non-default strides because their strides are passed explicitly.
 - `draft_logits=None` selects one-hot draft semantics. If an upper layer already replaced `None` with a dummy tensor, it must pass the original semantic flag through `has_draft_logits=False`.
+- Sparse candidate IDs and scores must have the same shape and strides, use int64 and fp32 respectively, and share the target device.
+- Sparse candidates and dense `draft_logits` cannot be used together. Sparse DFlash2 caching is selected for probabilistic drafting with standard rejection when entropy verification is disabled.
+- Block verification requires `cumulative_log_p` and does not support sparse candidate inputs.
 - `has_draft_logits=True` with `draft_logits=None` is invalid.
 - `num_reqs == 0` is supported as a no-op.
 - `vocab_size == 0` is rejected.
@@ -178,6 +201,7 @@ Workspace dtype is independent of the input logits dtype. Target/draft logits ar
 ## Origin and Differences
 
 - **Origin**: replaces the previous NPU MRV2 `_resample_kernel` / `_npu_gumbel_block_argmax` / upstream `_insert_resampled_kernel` path in `vllm_ascend/worker/v2/spec_decode/rejection_sampler_utils.py`.
+- **Sparse DFlash2 path**: computes residual mass from the candidate support; target probabilities still cover the full vocabulary.
 - **Previous random algorithm**:
   ```text
   residual logits
@@ -243,6 +267,7 @@ Covered behavior:
 | Partial `-inf` | zero-mass entries are never sampled; finite support keeps the expected distribution |
 | Vocabulary tail | `vocab_size = 1023, 1024, 1025` |
 | Full-draft residual | exact positive residual and normalized `(p-q)+` statistical distribution |
+| Sparse DFlash2 residual | end-to-end proposal and rejection distribution in `test_dflash_candidate_sampler.py` |
 | Bonus | random softmax distribution and greedy global argmax |
 | One-hot draft | rejected token exclusion, renormalized distribution, and `None`/dummy compatibility |
 | Greedy rejection | verification result is preserved and `num_sampled` advances |

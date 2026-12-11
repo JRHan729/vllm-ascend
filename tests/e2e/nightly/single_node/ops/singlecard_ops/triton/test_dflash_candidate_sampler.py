@@ -11,7 +11,10 @@ from vllm.v1.worker.gpu.sample.gumbel import _log1p_neg_stable
 from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as dflash2_speculator
 
 import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa: F401
+from vllm_ascend.ops.triton.spec_decode.dflash2_sparse_logits import cache_sparse_dflash2_logits
 from vllm_ascend.worker.v2.sample.gumbel import _gumbel_sample
+from vllm_ascend.worker.v2.spec_decode.dflash2.sparse_logits import SparseDFlash2DraftLogitsCache
+from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2CandidateSampler
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
 
@@ -121,6 +124,48 @@ def _make_draft_logits(num_reqs, steps, vocab, device):
     return cache, cache.values
 
 
+def test_sparse_candidate_cache_tracks_request_state_and_skips_padding():
+    max_reqs, num_reqs, steps, top_k = 4, 3, 2, 3
+    device = "npu"
+    candidate_ids = torch.arange(num_reqs * steps * top_k, dtype=torch.int64).view(num_reqs, steps, top_k).to(device)
+    candidate_scores = (
+        torch.arange(max_reqs * steps * top_k, dtype=torch.float32).view(max_reqs, steps, top_k).to(device)
+    )
+    request_state_indices = torch.tensor([2, 2, 0, 0, -1, -1], dtype=torch.int64, device=device)
+    cache = SparseDFlash2DraftLogitsCache.allocate(max_reqs, steps, top_k, torch.device(device))
+
+    cache_sparse_dflash2_logits(
+        candidate_ids,
+        candidate_scores,
+        request_state_indices,
+        cache.candidate_ids,
+        cache.candidate_scores,
+    )
+
+    expected_ids = torch.full((max_reqs, steps, top_k), -1, dtype=torch.int64)
+    expected_scores = torch.full((max_reqs, steps, top_k), -float("inf"), dtype=torch.float32)
+    expected_ids[2] = candidate_ids.cpu()[0]
+    expected_scores[2] = candidate_scores.cpu()[0]
+    expected_ids[0] = candidate_ids.cpu()[1]
+    expected_scores[0] = candidate_scores.cpu()[1]
+    torch.testing.assert_close(cache.candidate_ids.cpu(), expected_ids)
+    torch.testing.assert_close(cache.candidate_scores.cpu(), expected_scores)
+
+    replacement_ids = (candidate_ids[:1] + 100).contiguous()
+    replacement_scores = (candidate_scores[:1] - 100).contiguous()
+    cache_sparse_dflash2_logits(
+        replacement_ids,
+        replacement_scores,
+        torch.tensor([2, 2], dtype=torch.int64, device=device),
+        cache.candidate_ids,
+        cache.candidate_scores,
+    )
+    expected_ids[2] = replacement_ids.cpu()[0]
+    expected_scores[2] = replacement_scores.cpu()[0]
+    torch.testing.assert_close(cache.candidate_ids.cpu(), expected_ids)
+    torch.testing.assert_close(cache.candidate_scores.cpu(), expected_scores)
+
+
 @pytest.mark.parametrize("probabilistic", [False, True])
 def test_candidate_walk_preserves_conditional_scores_and_clears_old_cache(probabilistic):
     """Zero-temperature walks must preserve q along the chosen path for rejection."""
@@ -206,18 +251,24 @@ def test_probabilistic_candidate_walk_matches_proposal_distribution(temperature)
     torch.testing.assert_close(agreement, expected.square().sum(), atol=0.025, rtol=0.0)
 
 
+@pytest.mark.parametrize("sparse_cache", [False, True])
 @pytest.mark.parametrize("temperature", [0.5, 1.0, 2.0])
-def test_probabilistic_candidate_walk_caches_realized_conditional_distribution(temperature):
+def test_probabilistic_candidate_walk_caches_realized_conditional_distribution(temperature, sparse_cache):
     """Each second-step proposal and cache must depend on the sampled predecessor."""
     num_reqs, steps, topk = 8192, 2, 2
     device = torch.device("npu")
-    sampler = dflash2_speculator.CandidateSampler(num_reqs, steps, topk, device)
+    sampler_cls = AscendDFlash2CandidateSampler if sparse_cache else dflash2_speculator.CandidateSampler
+    sampler = sampler_cls(num_reqs, steps, topk, device)
     start = torch.tensor([0.0, 0.5])
     transitions = torch.tensor([[1.0, -0.5], [-1.0, 0.5]])
     scores = torch.stack((start.expand(topk, topk), transitions)).expand(num_reqs, -1, -1, -1).contiguous()
     candidates = torch.tensor([[0, 1], [2, 3]]).expand(num_reqs, -1, -1).contiguous()
     tokens = torch.empty(num_reqs, steps, dtype=torch.int64, device=device)
-    draft_logits, logits = _make_draft_logits(num_reqs, steps, 4, device)
+    if sparse_cache:
+        draft_logits = SparseDFlash2DraftLogitsCache.allocate(num_reqs, steps, topk, device)
+        logits = None
+    else:
+        draft_logits, logits = _make_draft_logits(num_reqs, steps, 4, device)
     sampler.sample(
         candidates.to(device),
         scores.to(device),
@@ -235,11 +286,20 @@ def test_probabilistic_candidate_walk_caches_realized_conditional_distribution(t
     observed = torch.bincount(joint_index, minlength=topk * topk).float().view(topk, topk) / num_reqs
     expected = (start / temperature).softmax(-1)[:, None] * (transitions / temperature).softmax(-1)
     torch.testing.assert_close(observed, expected, atol=0.025, rtol=0.0)
-    cached = logits.cpu()
-    torch.testing.assert_close(cached[:, 0, :2], start.expand(num_reqs, -1))
-    torch.testing.assert_close(cached[:, 1, 2:], transitions[tokens[:, 0]])
-    assert torch.isneginf(cached[:, 0, 2:]).all()
-    assert torch.isneginf(cached[:, 1, :2]).all()
+    if sparse_cache:
+        cached_ids = draft_logits.candidate_ids.cpu()
+        cached_scores = draft_logits.candidate_scores.cpu()
+        expected_scores = torch.empty_like(cached_scores)
+        expected_scores[:, 0] = start.expand(num_reqs, -1)
+        expected_scores[:, 1] = transitions[tokens[:, 0]]
+        torch.testing.assert_close(cached_ids, candidates.cpu())
+        torch.testing.assert_close(cached_scores, expected_scores)
+    else:
+        cached = logits.cpu()
+        torch.testing.assert_close(cached[:, 0, :2], start.expand(num_reqs, -1))
+        torch.testing.assert_close(cached[:, 1, 2:], transitions[tokens[:, 0]])
+        assert torch.isneginf(cached[:, 0, 2:]).all()
+        assert torch.isneginf(cached[:, 1, :2]).all()
 
     # Feed the actual walk and its sparse q into verification. A fixed target
     # makes every returned position's expected marginal known, including the
@@ -248,7 +308,7 @@ def test_probabilistic_candidate_walk_caches_realized_conditional_distribution(t
     query_len = steps + 1
     sampled, num_sampled = rejection_sample(
         target_logits=target.log().expand(num_reqs * query_len, -1).contiguous(),
-        draft_logits_cache=logits,
+        draft_logits_cache=draft_logits if sparse_cache else logits,
         draft_sampled=torch.cat((torch.zeros(num_reqs, 1, dtype=torch.int64), tokens), dim=1).flatten().to(device),
         cu_num_logits=torch.arange(num_reqs + 1, dtype=torch.int32, device=device) * query_len,
         pos=torch.tensor([9, 10, 11], dtype=torch.int32, device=device).repeat(num_reqs),

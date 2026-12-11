@@ -41,6 +41,7 @@ from vllm_ascend.worker.v2.spec_decode import init_speculator, pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
+from vllm_ascend.worker.v2.spec_decode.dflash2.sparse_logits import SparseDFlash2DraftLogitsCache
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
     AscendDFlash2Speculator,
     _selector_walk_kernel_ascend,
@@ -294,6 +295,61 @@ def test_patch_swaps_upstream_selector_walk_kernel():
     import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa: F401
 
     assert upstream._selector_walk_kernel is _selector_walk_kernel_ascend
+
+
+def test_sparse_draft_logits_cache_is_limited_to_standard_dflash2(monkeypatch):
+    import vllm_ascend.worker.v2.spec_decode.dflash2.speculator as ascend_dflash2
+
+    monkeypatch.setattr(
+        ascend_dflash2,
+        "get_ascend_config",
+        lambda: SimpleNamespace(rejection_sampler_config=SimpleNamespace(enable_entropy_verify=False)),
+    )
+    speculator = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
+    speculator.speculative_config = SimpleNamespace(
+        draft_sample_method="probabilistic",
+        rejection_sample_method="standard",
+    )
+    speculator.draft_watermarker = None
+
+    assert speculator._uses_sparse_draft_logits() is True
+    speculator.max_num_reqs = 4
+    speculator.num_speculative_steps = 3
+    speculator.top_k = 8
+    speculator.device = torch.device("cpu")
+    speculator._init_draft_logits(target_model=None)
+    assert isinstance(speculator.draft_logits, SparseDFlash2DraftLogitsCache)
+    assert speculator.draft_logits.candidate_ids.shape == (4, 3, 8)
+    assert not hasattr(speculator.draft_logits, "values")
+
+    speculator.speculative_config.draft_sample_method = "greedy"
+    assert speculator._uses_sparse_draft_logits() is False
+    speculator.speculative_config.draft_sample_method = "probabilistic"
+
+    speculator.speculative_config.rejection_sample_method = "block"
+    assert speculator._uses_sparse_draft_logits() is False
+    speculator.speculative_config.rejection_sample_method = "standard"
+    speculator.draft_watermarker = object()
+    assert speculator._uses_sparse_draft_logits() is False
+
+    speculator.draft_watermarker = None
+    monkeypatch.setattr(
+        ascend_dflash2,
+        "get_ascend_config",
+        lambda: SimpleNamespace(rejection_sampler_config=SimpleNamespace(enable_entropy_verify=True)),
+    )
+    assert speculator._uses_sparse_draft_logits() is False
+
+    class DerivedDFlash2Speculator(AscendDFlash2Speculator):
+        pass
+
+    derived = DerivedDFlash2Speculator.__new__(DerivedDFlash2Speculator)
+    derived.speculative_config = SimpleNamespace(
+        draft_sample_method="probabilistic",
+        rejection_sample_method="standard",
+    )
+    derived.draft_watermarker = None
+    assert derived._uses_sparse_draft_logits() is False
 
 
 def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(monkeypatch, tmp_path):

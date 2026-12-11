@@ -42,6 +42,7 @@ from vllm_ascend.ops.triton.spec_decode.entropy_verify import (
 )
 from vllm_ascend.ops.triton.spec_decode.resample import resample
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.spec_decode.dflash2.sparse_logits import SparseDFlash2DraftLogitsCache
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -78,6 +79,11 @@ def _probabilistic_rejection_kernel(
     draft_logits_ptr,
     draft_logits_stride_0,
     draft_logits_stride_1,
+    sparse_candidate_ids_ptr,
+    sparse_candidate_scores_ptr,
+    sparse_candidate_stride_0,
+    sparse_candidate_stride_1,
+    sparse_candidate_stride_2,
     # [num_logits, num_blocks]
     draft_local_max_ptr,
     draft_local_max_stride,
@@ -107,6 +113,9 @@ def _probabilistic_rejection_kernel(
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    HAS_SPARSE_DRAFT_LOGITS: tl.constexpr,
+    SPARSE_TOP_K: tl.constexpr,
+    BLOCK_SPARSE_K: tl.constexpr,
     SYNTHETIC_MODE: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
     USE_ENTROPY_VERIFY: tl.constexpr,
@@ -255,6 +264,61 @@ def _probabilistic_rejection_kernel(
                         PADDED_VOCAB_NUM_BLOCKS,
                     )
                     draft_log_prob = draft_logit - draft_lse
+                elif HAS_SPARSE_DRAFT_LOGITS:
+                    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+                    candidate_offsets = tl.arange(0, BLOCK_SPARSE_K)
+                    candidate_base = (
+                        req_state_idx * sparse_candidate_stride_0
+                        + i * sparse_candidate_stride_1
+                        + candidate_offsets * sparse_candidate_stride_2
+                    )
+                    candidate_slot_mask = candidate_offsets < SPARSE_TOP_K
+                    candidate_ids = tl.load(
+                        sparse_candidate_ids_ptr + candidate_base,
+                        mask=candidate_slot_mask,
+                        other=-1,
+                    )
+                    candidate_scores = tl.load(
+                        sparse_candidate_scores_ptr + candidate_base,
+                        mask=candidate_slot_mask,
+                        other=float("-inf"),
+                    ).to(tl.float32)
+                    candidate_mask = candidate_slot_mask & (candidate_ids >= 0)
+                    candidate_matches = candidate_mask & (candidate_ids == draft_sampled)
+                    has_candidate = tl.max(candidate_matches.to(tl.int32), axis=0) > 0
+                    if draft_temp == 0.0:
+                        draft_lse = 0.0
+                        draft_log_prob = tl.where(has_candidate, 0.0, float("-inf"))
+                    else:
+                        scaled_scores = candidate_scores / draft_temp
+                        scaled_scores = tl.where(candidate_scores == candidate_scores, scaled_scores, float("-inf"))
+                        candidate_score = tl.max(
+                            tl.where(candidate_matches, scaled_scores, float("-inf")),
+                            axis=0,
+                        )
+                        score_max = tl.max(
+                            tl.where(candidate_mask, scaled_scores, float("-inf")),
+                            axis=0,
+                        )
+                        score_sum = tl.sum(
+                            tl.where(
+                                candidate_mask,
+                                tl.exp(scaled_scores - score_max),
+                                0.0,
+                            ),
+                            axis=0,
+                        )
+                        has_mass = score_sum > 0.0
+                        draft_lse = tl.where(
+                            has_mass,
+                            score_max + tl.log(tl.where(has_mass, score_sum, 1.0)),
+                            float("-inf"),
+                        )
+                        draft_log_prob = tl.where(
+                            has_candidate & has_mass,
+                            candidate_score - draft_lse,
+                            float("-inf"),
+                        )
                 else:
                     # One-hot draft: q(draft_token) = 1, log_q = 0.
                     draft_log_prob = 0.0
@@ -315,9 +379,8 @@ def _probabilistic_rejection_kernel(
 def rejection_sample(
     # [num_logits, V]
     target_logits: torch.Tensor,
-    # [max_num_reqs, num_speculative_steps, V] raw tensor, or the
-    # upstream DraftLogitsCache object.
-    draft_logits_cache: "torch.Tensor | DraftLogitsCache | None",
+    # Dense cache, sparse DFlash2 candidate cache, or None for one-hot drafts.
+    draft_logits_cache: "torch.Tensor | DraftLogitsCache | SparseDFlash2DraftLogitsCache | None",
     # [num_logits]
     draft_sampled: torch.Tensor,
     # [num_reqs + 1]
@@ -371,10 +434,14 @@ def rejection_sample(
     assert draft_temperature.shape == temperature.shape
     if use_fp64:
         raise NotImplementedError("FP64 rejection sampling is not supported on NPU.")
-    # Upstream passes a `DraftLogitsCache` (values plus an optional per-row
-    # mapping); public callers (and the frozen one-card E2E) still pass
-    # the raw per-step tensor, which never carries a per-row mapping.
+    # Upstream passes a dense `DraftLogitsCache`; DFlash2 can use the sparse
+    # NPU cache, while public callers can still pass a raw tensor.
+    sparse_draft_logits_cache = None
     if draft_logits_cache is None:
+        draft_logits = None
+        draft_logits_row_mapping = None
+    elif isinstance(draft_logits_cache, SparseDFlash2DraftLogitsCache):
+        sparse_draft_logits_cache = draft_logits_cache
         draft_logits = None
         draft_logits_row_mapping = None
     elif isinstance(draft_logits_cache, torch.Tensor):
@@ -400,6 +467,8 @@ def rejection_sample(
         assert synthetic_conditional_rates is None, (
             "Block verification is incompatible with synthetic acceptance rates."
         )
+        if sparse_draft_logits_cache is not None:
+            raise NotImplementedError("Sparse DFlash2 draft logits do not support block verification on NPU.")
 
     if use_entropy_verify is None:
         config = get_ascend_config().rejection_sampler_config
@@ -415,6 +484,7 @@ def rejection_sample(
     num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
     has_draft_logits = draft_logits is not None
+    has_sparse_draft_logits = sparse_draft_logits_cache is not None
     draft_vocab_size = vocab_size
 
     # Both upstream kernels detect bonus rows using the total logit count.
@@ -431,6 +501,36 @@ def rejection_sample(
             vocab_size = min(vocab_size, draft_vocab_size)
         else:
             assert draft_vocab_size <= vocab_size
+    if sparse_draft_logits_cache is not None:
+        sparse_top_k = sparse_draft_logits_cache.top_k
+        sparse_candidate_ids = sparse_draft_logits_cache.candidate_ids
+        sparse_candidate_scores = sparse_draft_logits_cache.candidate_scores
+        if sparse_candidate_ids.ndim != 3 or sparse_candidate_scores.shape != sparse_candidate_ids.shape:
+            raise ValueError("Sparse DFlash2 candidate IDs and scores must share [requests, steps, top_k] shape")
+        if sparse_candidate_ids.stride() != sparse_candidate_scores.stride():
+            raise ValueError("Sparse DFlash2 candidate IDs and scores must use matching strides")
+        if sparse_top_k <= 0 or sparse_candidate_ids.shape[-1] != sparse_top_k:
+            raise ValueError("Sparse DFlash2 cache top_k does not match candidate storage")
+        if (
+            sparse_draft_logits_cache.num_steps != num_speculative_steps
+            or sparse_candidate_ids.shape[1] != num_speculative_steps
+        ):
+            raise ValueError("Sparse DFlash2 cache width does not match num_speculative_steps")
+        if sparse_candidate_ids.shape[0] < temperature.shape[0]:
+            raise ValueError("Sparse DFlash2 cache does not cover request-state slots")
+        if sparse_candidate_ids.dtype != torch.int64 or sparse_candidate_scores.dtype != torch.float32:
+            raise ValueError("Sparse DFlash2 cache must use int64 IDs and fp32 scores")
+        if (
+            sparse_candidate_ids.device != target_logits.device
+            or sparse_candidate_scores.device != target_logits.device
+        ):
+            raise ValueError("Sparse DFlash2 cache must share target_logits device")
+        sparse_block_k = triton.next_power_of_2(sparse_top_k)
+    else:
+        sparse_top_k = 1
+        sparse_block_k = 1
+        sparse_candidate_ids = target_logits.new_empty((1, 1, 1), dtype=torch.int64)
+        sparse_candidate_scores = target_logits.new_empty((1, 1, 1), dtype=torch.float32)
     # vLLM #61152 adds the draft width to each upstream kernel launch.
     draft_vocab_args = () if vllm_version_is("0.34.0") else (draft_vocab_size,)
     draft_temp_kwargs = {} if vllm_version_is("0.34.0") else {"draft_temp_ptr": draft_temperature}
@@ -573,6 +673,11 @@ def rejection_sample(
     num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
     target_rejected_logsumexp = target_logits.new_empty(num_reqs, dtype=torch.float32)
     draft_rejected_logsumexp = target_logits.new_empty(num_reqs, dtype=torch.float32)
+    if sparse_draft_logits_cache is None:
+        sparse_candidate_strides = (1, 1, 1)
+    else:
+        sparse_candidate_strides = sparse_candidate_ids.stride()
+
     _probabilistic_rejection_kernel[(num_reqs,)](
         sampled,
         sampled.stride(0),
@@ -591,6 +696,9 @@ def rejection_sample(
         draft_logits,
         draft_logits.stride(0),
         draft_logits.stride(1),
+        sparse_candidate_ids,
+        sparse_candidate_scores,
+        *sparse_candidate_strides,
         draft_local_max,
         draft_local_max.stride(0),
         draft_local_sumexp,
@@ -609,6 +717,9 @@ def rejection_sample(
         vocab_num_blocks,
         PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
         HAS_DRAFT_LOGITS=has_draft_logits,
+        HAS_SPARSE_DRAFT_LOGITS=has_sparse_draft_logits,
+        SPARSE_TOP_K=sparse_top_k,
+        BLOCK_SPARSE_K=sparse_block_k,
         SYNTHETIC_MODE=synthetic_conditional_rates is not None,
         USE_BLOCK_VERIFICATION=use_block_verification,
         USE_ENTROPY_VERIFY=use_entropy_verify,
@@ -635,5 +746,7 @@ def rejection_sample(
         draft_temperature=draft_temperature,
         cumulative_log_p=cumulative_log_p,
         use_block_verification=use_block_verification,
+        sparse_candidate_ids=sparse_candidate_ids if has_sparse_draft_logits else None,
+        sparse_candidate_scores=sparse_candidate_scores if has_sparse_draft_logits else None,
     )
     return sampled, num_sampled
